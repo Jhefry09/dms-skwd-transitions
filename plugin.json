@@ -1,0 +1,17 @@
+{
+    "id": "dmsSkwdTransitions",
+    "name": "Skwd Transitions",
+    "description": "Autonomous GPU shader transitions and progressive AI drawing reveal for DMS wallpapers",
+    "version": "1.0.0",
+    "license": "MIT",
+    "author": "Jhefry",
+    "icon": "auto_awesome_motion",
+    "type": "daemon",
+    "component": "./SkwdTransitions.qml",
+    "settings": "./SkwdTransitionsSettings.qml",
+    "permissions": [
+        "settings_read",
+        "settings_write"
+    ],
+    "requires_dms": ">=2.0.0"
+}

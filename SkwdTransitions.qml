@@ -1,0 +1,301 @@
+import QtQuick
+import Quickshell
+import Quickshell.Io
+import Quickshell.Wayland
+import qs.Common
+import qs.Services
+import qs.Modules.Plugins
+
+PluginComponent {
+    id: root
+
+    property bool enabled: pluginData.enabled !== undefined ? pluginData.enabled : true
+    property string effect: pluginData.effect || "slat-turn"
+    property int durationMs: pluginData.durationMs || 1500
+    property real slatCount: pluginData.slatCount || 16.0
+    property bool autoProcessAI: pluginData.autoProcessAI || false
+    property string renderLayer: pluginData.renderLayer || "overlay"
+
+    readonly property var effectiveLayer: renderLayer === "overlay" ? WlrLayer.Overlay : WlrLayer.Bottom
+
+    Process {
+        id: aiProcess
+        property string wallpaperPath: ""
+
+        command: ["python3", String(Qt.resolvedUrl("./scripts/draw_extractor.py")).replace("file://", ""), "--input", wallpaperPath]
+
+        stdout: StdioCollector {
+            onStreamFinished: {
+                if (text.trim()) {
+                    console.info("DmsSkwdTransitions AI Extractor:", text.trim());
+                }
+            }
+        }
+    }
+
+    Scope {
+        Variants {
+            model: Quickshell.screens
+
+            PanelWindow {
+                id: transWindow
+                required property var modelData
+
+                screen: modelData
+                WlrLayershell.layer: root.effectiveLayer
+                WlrLayershell.exclusionMode: ExclusionMode.Ignore
+
+                anchors.top: true
+                anchors.bottom: true
+                anchors.left: true
+                anchors.right: true
+
+                color: "transparent"
+                visible: isTransitioning
+
+                Region {
+                    id: emptyRegion
+                }
+                mask: emptyRegion
+
+                readonly property string currentScreenWallpaper: SessionData.getMonitorWallpaper(modelData.name) || SessionData.wallpaperPath || ""
+                property string lastWallpaper: ""
+                property string targetWallpaper: ""
+                property real transitionProgress: 0.0
+                property bool isTransitioning: false
+
+                Component.onCompleted: {
+                    if (currentScreenWallpaper) {
+                        lastWallpaper = currentScreenWallpaper;
+                    }
+                }
+
+                onCurrentScreenWallpaperChanged: {
+                    if (!root.enabled) return;
+                    const newPath = currentScreenWallpaper;
+                    if (!newPath || newPath.startsWith("#")) return;
+
+                    if (!lastWallpaper) {
+                        lastWallpaper = newPath;
+                        return;
+                    }
+
+                    if (newPath === lastWallpaper) return;
+
+                    if (isTransitioning) {
+                        springAnim.running = false;
+                        lastWallpaper = targetWallpaper;
+                    }
+
+                    targetWallpaper = newPath;
+                    isTransitioning = true;
+
+                    if (root.autoProcessAI) {
+                        aiProcess.wallpaperPath = newPath;
+                        aiProcess.running = true;
+                    }
+
+                    startDelayTimer.restart();
+                }
+
+                Timer {
+                    id: startDelayTimer
+                    interval: 32
+                    repeat: false
+                    onTriggered: springAnim.startSpring()
+                }
+
+                // Motor físico de resorte réplica exacta del algoritmo de skwd-wall
+                FrameAnimation {
+                    id: springAnim
+                    running: false
+
+                    property real currentX: 0.0
+                    property real velocity: 0.0
+                    readonly property real targetVal: 1.0
+
+                    function startSpring() {
+                        currentX = 0.0;
+                        velocity = 0.0;
+                        transWindow.transitionProgress = 0.0;
+                        running = true;
+                    }
+
+                    onTriggered: {
+                        // Delta de frame clamped para evitar saltos en drops de VSync
+                        const dt = Math.min(frameTime > 0.0 ? frameTime : 0.016, 0.05);
+
+                        // Ecuación de resorte críticamente amortiguado de skwd-wall: omega = 6.64 / seg
+                        const durationSec = Math.max(root.durationMs / 1000.0, 0.2);
+                        const omega = 6.64 / durationSec;
+                        const k = omega * omega;
+                        const c = 2.0 * omega;
+
+                        let remaining = dt;
+                        const hop = 1.0 / 240.0;
+                        while (remaining > 0.0) {
+                            const step = Math.min(remaining, hop);
+                            velocity += (-k * (currentX - targetVal) - c * velocity) * step;
+                            currentX += velocity * step;
+                            remaining -= step;
+                        }
+
+                        transWindow.transitionProgress = Math.max(0.0, Math.min(1.0, currentX));
+
+                        // Criterio de asentamiento del resorte
+                        if (Math.abs(currentX - targetVal) < 0.002 && Math.abs(velocity) < 0.01) {
+                            transWindow.transitionProgress = 1.0;
+                            running = false;
+                            transWindow.isTransitioning = false;
+                            transWindow.lastWallpaper = transWindow.targetWallpaper;
+                        }
+                    }
+                }
+
+                Item {
+                    anchors.fill: parent
+
+                    Image {
+                        id: imgPrevious
+                        anchors.fill: parent
+                        width: modelData.width
+                        height: modelData.height
+                        sourceSize: Qt.size(modelData.width, modelData.height)
+                        source: transWindow.lastWallpaper ? (transWindow.lastWallpaper.startsWith("file://") ? transWindow.lastWallpaper : "file://" + transWindow.lastWallpaper) : ""
+                        fillMode: Image.PreserveAspectCrop
+                        asynchronous: false
+                        cache: true
+                    }
+
+                    ShaderEffectSource {
+                        id: srcPrevious
+                        anchors.fill: parent
+                        sourceItem: imgPrevious
+                        hideSource: true
+                        live: transWindow.isTransitioning
+                        textureSize: Qt.size(modelData.width, modelData.height)
+                    }
+
+                    Image {
+                        id: imgTarget
+                        anchors.fill: parent
+                        width: modelData.width
+                        height: modelData.height
+                        sourceSize: Qt.size(modelData.width, modelData.height)
+                        source: transWindow.targetWallpaper ? (transWindow.targetWallpaper.startsWith("file://") ? transWindow.targetWallpaper : "file://" + transWindow.targetWallpaper) : ""
+                        fillMode: Image.PreserveAspectCrop
+                        asynchronous: false
+                        cache: true
+                    }
+
+                    ShaderEffectSource {
+                        id: srcTarget
+                        anchors.fill: parent
+                        sourceItem: imgTarget
+                        hideSource: true
+                        live: transWindow.isTransitioning
+                        textureSize: Qt.size(modelData.width, modelData.height)
+                    }
+
+                    Loader {
+                        id: effectLoader
+                        anchors.fill: parent
+                        active: transWindow.isTransitioning
+                        sourceComponent: root.effect === "sunlit-arcade" ? sunlitArcadeComp
+                                       : root.effect === "glitch" ? glitchComp
+                                       : root.effect === "drawing" ? drawingComp
+                                       : slatTurnComp
+                    }
+
+                    Component {
+                        id: slatTurnComp
+                        ShaderEffect {
+                            anchors.fill: parent
+                            property variant source1: srcPrevious
+                            property variant source2: srcTarget
+                            property real progress: transWindow.transitionProgress
+                            property real slatCount: root.slatCount
+                            property real stagger: 0.35
+                            property real fillMode: 2.0
+                            property real imageWidth1: modelData.width
+                            property real imageHeight1: modelData.height
+                            property real imageWidth2: modelData.width
+                            property real imageHeight2: modelData.height
+                            property real screenWidth: modelData.width
+                            property real screenHeight: modelData.height
+                            property vector4d fillColor: Qt.vector4d(0, 0, 0, 1)
+
+                            fragmentShader: Qt.resolvedUrl("./shaders/qsb/wp_slat_turn.frag.qsb")
+                        }
+                    }
+
+                    Component {
+                        id: sunlitArcadeComp
+                        ShaderEffect {
+                            anchors.fill: parent
+                            property variant source1: srcPrevious
+                            property variant source2: srcTarget
+                            property real progress: transWindow.transitionProgress
+                            property real rayIntensity: 1.0
+                            property real raySpeed: 1.0
+                            property real fillMode: 2.0
+                            property real imageWidth1: modelData.width
+                            property real imageHeight1: modelData.height
+                            property real imageWidth2: modelData.width
+                            property real imageHeight2: modelData.height
+                            property real screenWidth: modelData.width
+                            property real screenHeight: modelData.height
+                            property vector4d fillColor: Qt.vector4d(0, 0, 0, 1)
+
+                            fragmentShader: Qt.resolvedUrl("./shaders/qsb/wp_sunlit_arcade.frag.qsb")
+                        }
+                    }
+
+                    Component {
+                        id: glitchComp
+                        ShaderEffect {
+                            anchors.fill: parent
+                            property variant source1: srcPrevious
+                            property variant source2: srcTarget
+                            property real progress: transWindow.transitionProgress
+                            property real glitchScale: 1.0
+                            property real chromatic: 1.0
+                            property real fillMode: 2.0
+                            property real imageWidth1: modelData.width
+                            property real imageHeight1: modelData.height
+                            property real imageWidth2: modelData.width
+                            property real imageHeight2: modelData.height
+                            property real screenWidth: modelData.width
+                            property real screenHeight: modelData.height
+                            property vector4d fillColor: Qt.vector4d(0, 0, 0, 1)
+
+                            fragmentShader: Qt.resolvedUrl("./shaders/qsb/wp_glitch.frag.qsb")
+                        }
+                    }
+
+                    Component {
+                        id: drawingComp
+                        ShaderEffect {
+                            anchors.fill: parent
+                            property variant source1: srcPrevious
+                            property variant source2: srcTarget
+                            property real progress: transWindow.transitionProgress
+                            property real inkDensity: 1.0
+                            property real paperShade: 0.05
+                            property real fillMode: 2.0
+                            property real imageWidth1: modelData.width
+                            property real imageHeight1: modelData.height
+                            property real imageWidth2: modelData.width
+                            property real imageHeight2: modelData.height
+                            property real screenWidth: modelData.width
+                            property real screenHeight: modelData.height
+                            property vector4d fillColor: Qt.vector4d(0, 0, 0, 1)
+
+                            fragmentShader: Qt.resolvedUrl("./shaders/qsb/wp_drawing.frag.qsb")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

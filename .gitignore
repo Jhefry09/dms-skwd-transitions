@@ -1,0 +1,4 @@
+skwd-wall/
+__pycache__/
+*.pyc
+.cache/
