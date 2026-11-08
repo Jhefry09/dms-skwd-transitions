@@ -75,6 +75,8 @@ PluginComponent {
                 property string targetWallpaper: ""
                 property real transitionProgress: 0.0
                 property bool isTransitioning: false
+                property real drawOriginX: 0.5
+                property real drawOriginY: 0.38
 
                 Component.onCompleted: {
                     if (currentScreenWallpaper) {
@@ -101,6 +103,8 @@ PluginComponent {
 
                     targetWallpaper = newPath;
                     isTransitioning = true;
+                    drawOriginX = 0.35 + Math.random() * 0.3;
+                    drawOriginY = 0.25 + Math.random() * 0.3;
 
                     if (root.autoProcessAI) {
                         aiProcess.wallpaperPath = newPath;
@@ -324,6 +328,10 @@ PluginComponent {
                             property real imageHeight2: modelData.height
                             property real screenWidth: modelData.width
                             property real screenHeight: modelData.height
+                            property real originX: transWindow.drawOriginX
+                            property real originY: transWindow.drawOriginY
+                            property real unused1: 0.0
+                            property real unused2: 0.0
                             property vector4d fillColor: Qt.vector4d(0, 0, 0, 1)
 
                             fragmentShader: Qt.resolvedUrl("./shaders/qsb/wp_drawing.frag.qsb")

@@ -22,6 +22,10 @@ layout(std140, binding = 0) uniform buf {
     float imageHeight2;
     float screenWidth;
     float screenHeight;
+    float originX;       // Normalized X center of drawing & watercolor origin (0.0 - 1.0)
+    float originY;       // Normalized Y center of drawing & watercolor origin (0.0 - 1.0)
+    float unused1;
+    float unused2;
     vec4 fillColor;
 } ubuf;
 
@@ -87,7 +91,7 @@ float getLuminance(vec3 rgb) {
 
 // Procedural multi-directional Sobel edge filter on source2
 float computeEdge(vec2 uv) {
-    vec2 step = vec2(1.0 / max(ubuf.screenWidth, 1.0), 1.0 / max(ubuf.screenHeight, 1.0)) * 1.5;
+    vec2 step = vec2(1.0 / max(ubuf.screenWidth, 1.0), 1.0 / max(ubuf.screenHeight, 1.0)) * 1.35;
 
     float t1 = getLuminance(sampleWithFillMode(source2, uv + vec2(-step.x, -step.y), ubuf.imageWidth2, ubuf.imageHeight2).rgb);
     float t2 = getLuminance(sampleWithFillMode(source2, uv + vec2(0.0, -step.y), ubuf.imageWidth2, ubuf.imageHeight2).rgb);
@@ -101,7 +105,41 @@ float computeEdge(vec2 uv) {
     float gx = (t3 + 2.0 * m3 + b3) - (t1 + 2.0 * m1 + b1);
     float gy = (b1 + 2.0 * b2 + b3) - (t1 + 2.0 * t2 + t3);
 
-    return clamp(sqrt(gx * gx + gy * gy) * 2.8 * (ubuf.inkDensity > 0.0 ? ubuf.inkDensity : 1.0), 0.0, 1.0);
+    return clamp(sqrt(gx * gx + gy * gy) * 3.4 * (ubuf.inkDensity > 0.0 ? ubuf.inkDensity : 1.0), 0.0, 1.0);
+}
+
+// Pseudo-random 2D hash
+float hash(vec2 p) {
+    vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
+}
+
+// 2D Value Noise with Hermite smooth interpolation
+float noise(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    vec2 u = f * f * (3.0 - 2.0 * f);
+
+    float a = hash(i);
+    float b = hash(i + vec2(1.0, 0.0));
+    float c = hash(i + vec2(0.0, 1.0));
+    float d = hash(i + vec2(1.0, 1.0));
+
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+// Fractal Brownian Motion (FBM) for organic fluid / paper fiber roughness
+float fbm(vec2 p) {
+    float v = 0.0;
+    float a = 0.5;
+    mat2 rot = mat2(0.8, 0.6, -0.6, 0.8);
+    for (int i = 0; i < 4; ++i) {
+        v += a * noise(p);
+        p = rot * p * 2.02 + vec2(17.13, 23.71);
+        a *= 0.5;
+    }
+    return v;
 }
 
 void main() {
@@ -111,27 +149,80 @@ void main() {
     vec4 color1 = sampleWithFillMode(source1, uv, ubuf.imageWidth1, ubuf.imageHeight1);
     vec4 color2 = sampleWithFillMode(source2, uv, ubuf.imageWidth2, ubuf.imageHeight2);
 
-    // Dynamic paper backdrop tone
-    vec3 paper = mix(vec3(0.96, 0.95, 0.92), vec3(0.12, 0.12, 0.13), ubuf.paperShade);
+    // Focal origin point for drawing and watercolor bloom
+    vec2 origin = vec2(
+        (ubuf.originX > 0.001 && ubuf.originX < 0.999) ? ubuf.originX : 0.5,
+        (ubuf.originY > 0.001 && ubuf.originY < 0.999) ? ubuf.originY : 0.38
+    );
+
+    // Screen aspect-ratio corrected distance from origin
+    float aspect = ubuf.screenWidth / max(ubuf.screenHeight, 1.0);
+    vec2 delta = (uv - origin) * vec2(aspect, 1.0);
+    float dist = length(delta);
+
+    // Dynamic sketchbook paper backdrop tone with subtle tactile fiber grain
+    vec3 paperTone = mix(vec3(0.95, 0.93, 0.89), vec3(0.14, 0.14, 0.15), ubuf.paperShade);
+    float paperGrain = (noise(uv * 160.0) - 0.5) * 0.035;
+    vec3 paper = clamp(paperTone + vec3(paperGrain), 0.0, 1.0);
+
+    // Phase 0: Smooth fade from old wallpaper into sketchbook canvas (p: 0.0 -> 0.12)
+    float canvasFade = smoothstep(0.0, 0.12, p);
+    vec3 baseCanvas = mix(color1.rgb, paper, canvasFade);
 
     // Compute edge stroke intensity
     float edge = computeEdge(uv);
 
-    // Phase 1 (p from 0.0 to 0.45): Fade source1 into sketch canvas while ink lines are drawn
-    float sketchProgress = clamp(p / 0.45, 0.0, 1.0);
-    float canvasFade = smoothstep(0.0, 0.35, p);
-    vec3 baseCanvas = mix(color1.rgb, paper, canvasFade);
+    // Phase 1: Progressive sketching from origin outward (p: 0.05 -> 0.48)
+    float sketchProgress = clamp((p - 0.05) / 0.43, 0.0, 1.0);
 
-    // Progressive stroke threshold reveal
-    float strokeCutoff = 1.0 - sketchProgress * 0.98;
-    float inkStroke = smoothstep(strokeCutoff, strokeCutoff + 0.12, edge);
+    // Multi-scale noise for natural pencil stroke clustering and directional hatching
+    float strokeNoise = noise(uv * 9.0) * 0.22 + noise(uv * 2.5) * 0.15;
 
-    vec3 inkColor = mix(vec3(0.08, 0.08, 0.1), vec3(0.9, 0.9, 0.95), ubuf.paperShade);
-    vec3 sketchComposite = mix(baseCanvas, inkColor, inkStroke);
+    // Structural edges (higher edge value) appear earlier; strokes near origin appear first
+    float strokeOrder = (dist * 0.62) + strokeNoise - (edge * 0.20);
 
-    // Phase 2 (p from 0.45 to 1.0): Watercolor bloom wash reveals full photo
-    float colorBloom = smoothstep(0.40, 0.98, p);
-    vec3 finalRgb = mix(sketchComposite, color2.rgb, colorBloom);
+    // Stroke reveal: as sketchProgress advances, it progressively covers higher strokeOrder
+    float strokeFront = sketchProgress * 1.15;
+    float strokeReveal = smoothstep(strokeOrder + 0.04, strokeOrder - 0.02, strokeFront);
+
+    // Ink stroke intensity
+    float inkStroke = smoothstep(0.16, 0.62, edge) * strokeReveal;
+
+    // Ink pigment color: graphite / warm charcoal
+    vec3 inkColor = mix(vec3(0.10, 0.09, 0.12), vec3(0.88, 0.88, 0.93), ubuf.paperShade);
+    vec3 sketchComposite = mix(baseCanvas, inkColor, inkStroke * 0.92);
+
+    // Phase 2: Watercolor wash spreading from origin point outward (p: 0.50 -> 0.92)
+    float paintProgress = clamp((p - 0.50) / 0.42, 0.0, 1.0);
+
+    // Maximum distance across 16:9 canvas from any origin point
+    float maxPaintRadius = 1.60;
+    float currentPaintRadius = paintProgress * maxPaintRadius;
+
+    // Organic watercolor capillary bleeding along paper fibers
+    float bleedRoughness = fbm(uv * 12.0) * 0.14 + fbm(uv * 28.0) * 0.05;
+    float bleedDist = dist + bleedRoughness;
+
+    // Paint coverage mask: 0 outside puddle, 1 inside wet watercolor wash
+    float paintMask = smoothstep(currentPaintRadius + 0.035, currentPaintRadius - 0.015, bleedDist);
+
+    // Wet-edge pigment accumulation ring (darker capillary edge along advancing front)
+    float frontDist = abs(bleedDist - currentPaintRadius);
+    float wetEdge = smoothstep(0.04, 0.0, frontDist) * paintMask * smoothstep(0.0, 0.15, paintProgress);
+
+    // Realistic watercolor layering:
+    vec3 paintRgb = color2.rgb;
+    // Darken wet capillary edge
+    paintRgb = mix(paintRgb, paintRgb * 0.62, wetEdge * 0.75);
+    // Under the watercolor wash, ink lines remain artistically visible
+    paintRgb = mix(paintRgb, inkColor * 0.6 + paintRgb * 0.4, inkStroke * 0.55);
+
+    // Composite watercolor wash over the sketch canvas
+    vec3 withWatercolor = mix(sketchComposite, paintRgb, paintMask);
+
+    // Phase 3: Final pristine finish into full wallpaper image (p: 0.90 -> 1.0)
+    float finalResolve = smoothstep(0.90, 0.99, p);
+    vec3 finalRgb = mix(withWatercolor, color2.rgb, finalResolve);
 
     fragColor = vec4(clamp(finalRgb, 0.0, 1.0), 1.0) * ubuf.qt_Opacity;
 }
