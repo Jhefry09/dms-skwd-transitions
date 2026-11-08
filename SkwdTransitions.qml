@@ -121,49 +121,67 @@ PluginComponent {
                     onTriggered: springAnim.startSpring()
                 }
 
-                // Motor físico de resorte réplica exacta del algoritmo de skwd-wall
+                // Motor físico y cinemático de transiciones
                 FrameAnimation {
                     id: springAnim
                     running: false
 
                     property real currentX: 0.0
                     property real velocity: 0.0
+                    property real elapsedTime: 0.0
                     readonly property real targetVal: 1.0
 
                     function startSpring() {
                         currentX = 0.0;
                         velocity = 0.0;
+                        elapsedTime = 0.0;
                         transWindow.transitionProgress = 0.0;
                         running = true;
                     }
 
                     onTriggered: {
-                        // Delta de frame clamped para evitar saltos en drops de VSync
                         const dt = Math.min(frameTime > 0.0 ? frameTime : 0.016, 0.05);
 
-                        // Ecuación de resorte críticamente amortiguado de skwd-wall: omega = 6.64 / seg
-                        const durationSec = Math.max(root.durationMs / 1000.0, 0.2);
-                        const omega = 6.64 / durationSec;
-                        const k = omega * omega;
-                        const c = 2.0 * omega;
+                        if (root.effect === "drawing") {
+                            // Curva cinemática deliberada de 4.5s mínimo para dibujo progresivo y acuarela
+                            const totalDuration = Math.max(root.durationMs / 1000.0, 4.5);
+                            elapsedTime += dt;
+                            const t = Math.min(elapsedTime / totalDuration, 1.0);
 
-                        let remaining = dt;
-                        const hop = 1.0 / 240.0;
-                        while (remaining > 0.0) {
-                            const step = Math.min(remaining, hop);
-                            velocity += (-k * (currentX - targetVal) - c * velocity) * step;
-                            currentX += velocity * step;
-                            remaining -= step;
-                        }
+                            // InOutQuad suave para que el lápiz trace visiblemente y la acuarela fluya
+                            const eased = t < 0.5 ? 2.0 * t * t : 1.0 - Math.pow(-2.0 * t + 2.0, 2) / 2.0;
+                            transWindow.transitionProgress = eased;
 
-                        transWindow.transitionProgress = Math.max(0.0, Math.min(1.0, currentX));
+                            if (t >= 1.0) {
+                                transWindow.transitionProgress = 1.0;
+                                running = false;
+                                transWindow.isTransitioning = false;
+                                transWindow.lastWallpaper = transWindow.targetWallpaper;
+                            }
+                        } else {
+                            // Ecuación de resorte críticamente amortiguado de skwd-wall: omega = 6.64 / seg
+                            const durationSec = Math.max(root.durationMs / 1000.0, 0.2);
+                            const omega = 6.64 / durationSec;
+                            const k = omega * omega;
+                            const c = 2.0 * omega;
 
-                        // Criterio de asentamiento del resorte
-                        if (Math.abs(currentX - targetVal) < 0.002 && Math.abs(velocity) < 0.01) {
-                            transWindow.transitionProgress = 1.0;
-                            running = false;
-                            transWindow.isTransitioning = false;
-                            transWindow.lastWallpaper = transWindow.targetWallpaper;
+                            let remaining = dt;
+                            const hop = 1.0 / 240.0;
+                            while (remaining > 0.0) {
+                                const step = Math.min(remaining, hop);
+                                velocity += (-k * (currentX - targetVal) - c * velocity) * step;
+                                currentX += velocity * step;
+                                remaining -= step;
+                            }
+
+                            transWindow.transitionProgress = Math.max(0.0, Math.min(1.0, currentX));
+
+                            if (Math.abs(currentX - targetVal) < 0.002 && Math.abs(velocity) < 0.01) {
+                                transWindow.transitionProgress = 1.0;
+                                running = false;
+                                transWindow.isTransitioning = false;
+                                transWindow.lastWallpaper = transWindow.targetWallpaper;
+                            }
                         }
                     }
                 }
