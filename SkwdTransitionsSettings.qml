@@ -47,11 +47,12 @@ PluginSettings {
     SelectionSetting {
         settingKey: "renderLayer"
         label: "Layer Placement"
-        description: "Choose whether the animation runs on the desktop surface or above all windows."
-        defaultValue: "bottom"
+        description: "Control where the transition is rendered relative to desktop widgets and windows."
+        defaultValue: "background"
         options: [
-            { label: "Desktop Surface (Below Windows)", value: "bottom" },
-            { label: "Fullscreen Overlay (Above Windows)", value: "overlay" }
+            { label: "Background (Behind Desktop Widgets)", value: "background" },
+            { label: "Desktop Surface (Above Desktop Widgets)", value: "bottom" },
+            { label: "Fullscreen Overlay (Above All Windows)", value: "overlay" }
         ]
     }
 

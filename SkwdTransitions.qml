@@ -14,9 +14,20 @@ PluginComponent {
     property int durationMs: pluginData.durationMs || 1500
     property real slatCount: pluginData.slatCount || 16.0
     property bool autoProcessAI: pluginData.autoProcessAI || false
-    property string renderLayer: pluginData.renderLayer || "overlay"
+    property string renderLayer: pluginData.renderLayer || "background"
 
-    readonly property var effectiveLayer: renderLayer === "overlay" ? WlrLayer.Overlay : WlrLayer.Bottom
+    readonly property var effectiveLayer: {
+        switch (renderLayer) {
+        case "background":
+            return WlrLayer.Background;
+        case "bottom":
+            return WlrLayer.Bottom;
+        case "overlay":
+            return WlrLayer.Overlay;
+        default:
+            return WlrLayer.Background;
+        }
+    }
 
     Process {
         id: aiProcess
@@ -42,6 +53,7 @@ PluginComponent {
                 required property var modelData
 
                 screen: modelData
+                WlrLayershell.namespace: "dms:wallpaper-transition"
                 WlrLayershell.layer: root.effectiveLayer
                 WlrLayershell.exclusionMode: ExclusionMode.Ignore
 
