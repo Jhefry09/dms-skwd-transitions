@@ -201,10 +201,33 @@ PluginComponent {
                         id: effectLoader
                         anchors.fill: parent
                         active: transWindow.isTransitioning
-                        sourceComponent: root.effect === "sunlit-arcade" ? sunlitArcadeComp
+                        sourceComponent: root.effect === "cosmic-vortex" ? cosmicVortexComp
+                                       : root.effect === "sunlit-arcade" ? sunlitArcadeComp
                                        : root.effect === "glitch" ? glitchComp
                                        : root.effect === "drawing" ? drawingComp
                                        : slatTurnComp
+                    }
+
+                    Component {
+                        id: cosmicVortexComp
+                        ShaderEffect {
+                            anchors.fill: parent
+                            property variant source1: srcPrevious
+                            property variant source2: srcTarget
+                            property real progress: transWindow.transitionProgress
+                            property real twistStrength: 8.0
+                            property real chromatic: 1.0
+                            property real fillMode: 2.0
+                            property real imageWidth1: modelData.width
+                            property real imageHeight1: modelData.height
+                            property real imageWidth2: modelData.width
+                            property real imageHeight2: modelData.height
+                            property real screenWidth: modelData.width
+                            property real screenHeight: modelData.height
+                            property vector4d fillColor: Qt.vector4d(0, 0, 0, 1)
+
+                            fragmentShader: Qt.resolvedUrl("./shaders/qsb/wp_cosmic_vortex.frag.qsb")
+                        }
                     }
 
                     Component {

@@ -36,6 +36,7 @@ PluginSettings {
         description: "Select the GPU shader used when switching wallpapers."
         defaultValue: "slat-turn"
         options: [
+            { label: "Cosmic Singularity (Gravitational Vortex)", value: "cosmic-vortex" },
             { label: "Spinning Photo Slats (3D)", value: "slat-turn" },
             { label: "Sunlit Arcade (Volumetric Rays)", value: "sunlit-arcade" },
             { label: "Digital Glitch & Chromatic Aberration", value: "glitch" },
