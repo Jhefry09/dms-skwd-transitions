@@ -1,7 +1,11 @@
 skwd-wall/
+skwd-deck/
+skwd-paper/
+tools/dms-draw-prep/target/
 __pycache__/
 *.pyc
 .cache/
 *.mp4
 *.webp
+.engram/
 
