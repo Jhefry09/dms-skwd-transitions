@@ -1,0 +1,25 @@
+[package]
+name = "dms-draw-prep"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Autonomous Rust drawing preprocessor and timing-map baker for dms-skwd-transitions"
+
+[dependencies]
+anyhow = "1"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "bmp", "gif", "tiff"] }
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["api-27", "cuda", "load-dynamic", "std"] }
+rayon = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
