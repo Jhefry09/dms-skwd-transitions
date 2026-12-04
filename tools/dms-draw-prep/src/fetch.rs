@@ -133,19 +133,36 @@ fn download_curl(url: &str, dst: &Path, expected_sha256: &str) -> Result<()> {
     Ok(())
 }
 
+fn is_compatible_runtime(path: &Path) -> bool {
+    let Ok(abs) = std::path::absolute(path) else {
+        return false;
+    };
+    abs.is_file() && ort::init_from(&abs).is_ok()
+}
+
+#[allow(dead_code)]
 fn resolve_runtime(dest: &Path) -> Result<String> {
+    resolve_runtime_from(dest, &RUNTIME_CANDIDATES, true, &is_compatible_runtime)
+}
+
+fn resolve_runtime_from(
+    dest: &Path,
+    candidates: &[&str],
+    allow_local: bool,
+    is_compatible: &impl Fn(&Path) -> bool,
+) -> Result<String> {
     let local_rt = dest.join("libonnxruntime.so");
-    if local_rt.is_file() {
+    if allow_local && is_compatible(&local_rt) {
         return Ok("libonnxruntime.so".to_owned());
     }
-    for candidate in RUNTIME_CANDIDATES {
+    for &candidate in candidates {
         let path = Path::new(candidate);
-        if path.is_file() {
+        if is_compatible(path) {
             return Ok(candidate.to_owned());
         }
     }
     bail!(
-        "ONNX Runtime shared library not found; checked local {} and system paths",
+        "compatible ONNX Runtime (API 27+) shared library not found; checked local {} and system paths",
         local_rt.display()
     );
 }
@@ -171,16 +188,40 @@ pub fn build_pack_json(lock: &ModelLock, runtime: &str, has_webgpu: bool) -> Res
 }
 
 pub fn run_fetch(lock_path: &Path, dest_dir: &Path) -> Result<()> {
+    run_fetch_with(
+        lock_path,
+        dest_dir,
+        Path::new(SYSTEM_MODELS_DIR),
+        &RUNTIME_CANDIDATES,
+        download_curl,
+        is_compatible_runtime,
+    )
+}
+
+fn run_fetch_with<F, P>(
+    lock_path: &Path,
+    dest_dir: &Path,
+    system_dir: &Path,
+    runtime_candidates: &[&str],
+    mut download: F,
+    is_compatible: P,
+) -> Result<()>
+where
+    F: FnMut(&str, &Path, &str) -> Result<()>,
+    P: Fn(&Path) -> bool,
+{
     let lock = parse_lock(lock_path)?;
     std::fs::create_dir_all(dest_dir)
         .with_context(|| format!("create models dir {}", dest_dir.display()))?;
 
-    let system_dir = Path::new(SYSTEM_MODELS_DIR);
     let total = lock.files.len();
     let mut verified = 0usize;
     let mut copied = 0usize;
     let mut downloaded = 0usize;
     let mut has_webgpu = false;
+    let has_locked_runtime = lock.files.iter().any(|f| f.role == "runtime");
+    let mut local_runtime_valid = !has_locked_runtime;
+    let mut fallback_runtime: Option<String> = None;
 
     for (idx, item) in lock.files.iter().enumerate() {
         let target = dest_dir.join(&item.path);
@@ -190,18 +231,32 @@ pub fn run_fetch(lock_path: &Path, dest_dir: &Path) -> Result<()> {
             verified += 1;
             if item.role == "webgpu" {
                 has_webgpu = true;
+            } else if item.role == "runtime" {
+                local_runtime_valid = true;
             }
             emit("verified", (idx + 1) as f32 / total.max(1) as f32, &item.path, idx + 1, total);
             continue;
         }
 
         let sys_candidate = system_dir.join(&item.path);
-        if verify_sha256(&sys_candidate, &item.sha256)? {
+        let mut copy_src = verify_sha256(&sys_candidate, &item.sha256)?.then_some(sys_candidate);
+        if copy_src.is_none() && item.role == "runtime" {
+            for &candidate in runtime_candidates {
+                let path = Path::new(candidate);
+                if verify_sha256(path, &item.sha256)? {
+                    copy_src = Some(path.to_path_buf());
+                    break;
+                }
+            }
+        }
+        if let Some(src) = copy_src {
             emit("copying", frac, &item.path, idx + 1, total);
-            copy_atomic(&sys_candidate, &target)?;
+            copy_atomic(&src, &target)?;
             copied += 1;
             if item.role == "webgpu" {
                 has_webgpu = true;
+            } else if item.role == "runtime" {
+                local_runtime_valid = true;
             }
             emit("copied", (idx + 1) as f32 / total.max(1) as f32, &item.path, idx + 1, total);
             continue;
@@ -209,17 +264,54 @@ pub fn run_fetch(lock_path: &Path, dest_dir: &Path) -> Result<()> {
 
         if let Some(url) = item.url.as_deref().filter(|u| !u.is_empty()) {
             emit("downloading", frac, &item.path, idx + 1, total);
-            download_curl(url, &target, &item.sha256)?;
-            downloaded += 1;
-            if item.role == "webgpu" {
-                has_webgpu = true;
+            match download(url, &target, &item.sha256) {
+                Ok(()) => {
+                    downloaded += 1;
+                    if item.role == "webgpu" {
+                        has_webgpu = true;
+                    } else if item.role == "runtime" {
+                        local_runtime_valid = true;
+                    }
+                    emit(
+                        "downloaded",
+                        (idx + 1) as f32 / total.max(1) as f32,
+                        &item.path,
+                        idx + 1,
+                        total,
+                    );
+                    continue;
+                }
+                Err(err) if item.optional => {
+                    eprintln!("warning: optional {} download failed, skipping: {err:#}", item.path);
+                    continue;
+                }
+                Err(err) if item.role == "runtime" => {
+                    if let Ok(rt) =
+                        resolve_runtime_from(dest_dir, runtime_candidates, false, &is_compatible)
+                    {
+                        eprintln!(
+                            "warning: {} download failed, falling back to system runtime {rt}: {err:#}",
+                            item.path
+                        );
+                        fallback_runtime = Some(rt);
+                        continue;
+                    }
+                    return Err(err);
+                }
+                Err(err) => return Err(err),
             }
-            emit("downloaded", (idx + 1) as f32 / total.max(1) as f32, &item.path, idx + 1, total);
-            continue;
         }
 
         if item.optional {
             continue;
+        }
+        if item.role == "runtime" {
+            if let Ok(rt) =
+                resolve_runtime_from(dest_dir, runtime_candidates, false, &is_compatible)
+            {
+                fallback_runtime = Some(rt);
+                continue;
+            }
         }
 
         bail!(
@@ -229,7 +321,10 @@ pub fn run_fetch(lock_path: &Path, dest_dir: &Path) -> Result<()> {
         );
     }
 
-    let runtime = resolve_runtime(dest_dir)?;
+    let runtime = match fallback_runtime {
+        Some(rt) => rt,
+        None => resolve_runtime_from(dest_dir, runtime_candidates, local_runtime_valid, &is_compatible)?,
+    };
     let pack_bytes = build_pack_json(&lock, &runtime, has_webgpu)?;
     let pack_tmp = dest_dir.join("pack.json.tmp");
     let pack_path = dest_dir.join("pack.json");
@@ -276,5 +371,145 @@ mod tests {
         let expected = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
         assert!(verify_sha256(&file, expected).unwrap());
         assert!(!verify_sha256(&file, "0000").unwrap());
+    }
+
+    #[test]
+    fn optional_provider_download_failure_still_generates_pack() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("models");
+        std::fs::create_dir_all(&dest).unwrap();
+        let sys_rt = dir.path().join("libonnxruntime.so.system");
+        std::fs::write(&sys_rt, b"runtime").unwrap();
+
+        let lock_file = dir.path().join("models.lock.json");
+        std::fs::write(
+            &lock_file,
+            serde_json::json!({
+                "format": 1,
+                "subject_classes": [0],
+                "subject_confidence": 0.3,
+                "files": [
+                    {
+                        "path": "libonnxruntime_providers_webgpu.so",
+                        "role": "webgpu",
+                        "size": 1,
+                        "sha256": "0000",
+                        "url": "https://example.invalid/webgpu.so",
+                        "optional": true
+                    }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let candidates = [sys_rt.to_str().unwrap()];
+        run_fetch_with(
+            &lock_file,
+            &dest,
+            dir.path(),
+            &candidates,
+            |url, _, _| bail!("simulated download failure for {url}"),
+            |path| path == sys_rt.as_path(),
+        )
+        .unwrap();
+
+        let pack: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dest.join("pack.json")).unwrap()).unwrap();
+        assert!(pack.get("webgpu").is_none());
+        assert_eq!(pack["runtime"], sys_rt.to_str().unwrap());
+    }
+
+    #[test]
+    fn runtime_download_failure_falls_back_to_compatible_system_runtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("models");
+        std::fs::create_dir_all(&dest).unwrap();
+        let incompatible_rt = dir.path().join("libonnxruntime.so.1.22.2");
+        let compatible_rt = dir.path().join("libonnxruntime.so.1.27.0");
+        std::fs::write(&incompatible_rt, b"api-22").unwrap();
+        std::fs::write(&compatible_rt, b"api-27").unwrap();
+
+        let lock_file = dir.path().join("models.lock.json");
+        std::fs::write(
+            &lock_file,
+            serde_json::json!({
+                "format": 1,
+                "subject_classes": [0],
+                "subject_confidence": 0.3,
+                "files": [
+                    {
+                        "path": "libonnxruntime.so",
+                        "role": "runtime",
+                        "size": 1,
+                        "sha256": "deadbeef",
+                        "url": "https://example.invalid/libonnxruntime.so"
+                    }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let candidates = [incompatible_rt.to_str().unwrap(), compatible_rt.to_str().unwrap()];
+        run_fetch_with(
+            &lock_file,
+            &dest,
+            dir.path(),
+            &candidates,
+            |url, _, _| bail!("simulated download failure for {url}"),
+            |path| path == compatible_rt.as_path(),
+        )
+        .unwrap();
+
+        let pack: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dest.join("pack.json")).unwrap()).unwrap();
+        assert_eq!(pack["runtime"], compatible_rt.to_str().unwrap());
+    }
+
+    #[test]
+    fn runtime_download_failure_rejects_corrupt_local_and_incompatible_system_runtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("models");
+        std::fs::create_dir_all(&dest).unwrap();
+        let corrupt_local = dest.join("libonnxruntime.so");
+        std::fs::write(&corrupt_local, b"truncated-local-runtime").unwrap();
+        let incompatible_rt = dir.path().join("libonnxruntime.so.1.22.2");
+        std::fs::write(&incompatible_rt, b"api-22").unwrap();
+
+        let lock_file = dir.path().join("models.lock.json");
+        std::fs::write(
+            &lock_file,
+            serde_json::json!({
+                "format": 1,
+                "subject_classes": [0],
+                "subject_confidence": 0.3,
+                "files": [
+                    {
+                        "path": "libonnxruntime.so",
+                        "role": "runtime",
+                        "size": 1,
+                        "sha256": "deadbeef",
+                        "url": "https://example.invalid/libonnxruntime.so"
+                    }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let candidates = [incompatible_rt.to_str().unwrap()];
+        let err = run_fetch_with(
+            &lock_file,
+            &dest,
+            dir.path(),
+            &candidates,
+            |url, _, _| bail!("simulated download failure for {url}"),
+            |path| path == corrupt_local.as_path(),
+        )
+        .unwrap_err();
+
+        assert!(err.to_string().contains("simulated download failure"));
+        assert!(!dest.join("pack.json").exists());
     }
 }
