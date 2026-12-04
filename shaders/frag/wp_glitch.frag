@@ -22,6 +22,7 @@ layout(std140, binding = 0) uniform buf {
     float imageHeight2;
     float screenWidth;
     float screenHeight;
+    float glitchRows;
     vec4 fillColor;
 } ubuf;
 
@@ -91,15 +92,15 @@ void main() {
     float peak = sin(p * 3.14159265); // Glitch peaks in the middle
 
     // Scanline row slice jitter
-    float rows = 36.0;
+    float rows = clamp(ubuf.glitchRows, 8.0, 96.0);
     float rowIdx = floor(uv.y * rows);
     float jitter = (hash2(vec2(rowIdx, floor(p * 18.0))) - 0.5) * 2.0;
-    float shiftAmount = jitter * 0.075 * peak * (ubuf.glitchScale > 0.0 ? ubuf.glitchScale : 1.0);
+    float shiftAmount = jitter * 0.075 * peak * max(ubuf.glitchScale, 0.0);
 
     vec2 shiftedUv = vec2(clamp(uv.x + shiftAmount, 0.0, 1.0), uv.y);
 
     // Chromatic aberration split vector
-    float split = 0.018 * peak * (ubuf.chromatic > 0.0 ? ubuf.chromatic : 1.0);
+    float split = 0.018 * peak * max(ubuf.chromatic, 0.0);
     vec2 uvR = vec2(clamp(shiftedUv.x + split, 0.0, 1.0), shiftedUv.y);
     vec2 uvG = shiftedUv;
     vec2 uvB = vec2(clamp(shiftedUv.x - split, 0.0, 1.0), shiftedUv.y);

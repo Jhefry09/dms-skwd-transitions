@@ -23,6 +23,8 @@ layout(std140, binding = 0) uniform buf {
     float screenWidth;
     float screenHeight;
     vec4 fillColor;
+    vec4 glowPrimary;
+    vec4 glowSecondary;
 } ubuf;
 
 vec2 calculateUV(vec2 uv, float imgWidth, float imgHeight) {
@@ -86,7 +88,7 @@ void main() {
 
     // 1. Remolino Gravitacional (Torsión angular espacio-temporal)
     float bell = sin(p * 3.14159265);
-    float twistMax = (ubuf.twistStrength > 0.0 ? ubuf.twistStrength : 8.0) * bell;
+    float twistMax = max(ubuf.twistStrength, 0.0) * bell;
     float twist = twistMax * exp(-dist * 2.2);
 
     float twistedAngle = angle + twist;
@@ -106,7 +108,7 @@ void main() {
     warpedUV += dir * shockwave;
 
     // 4. Dispersión Espectral Prismática (Cromática)
-    float chromaAmount = (0.025 * bell + abs(shockwave) * 0.5) * (ubuf.chromatic > 0.0 ? ubuf.chromatic : 1.0);
+    float chromaAmount = (0.025 * bell + abs(shockwave) * 0.5) * max(ubuf.chromatic, 0.0);
 
     // 5. Muestreo de ambos fondos con distorsión prismática
     vec4 colA = samplePrismatic(source1, warpedUV, dir, chromaAmount, ubuf.imageWidth1, ubuf.imageHeight1);
@@ -123,9 +125,9 @@ void main() {
     float ring1 = exp(-abs(dist - horizonRadius) * 22.0) * bell * 1.8;
     float ring2 = exp(-abs(dist - waveSpeed) * 35.0) * (1.0 - p) * 1.4;
 
-    // Gradiente térmico estelar: violeta cósmico -> cian eléctrico -> dorado estelar
-    vec3 glowColor = mix(vec3(0.55, 0.2, 1.0), vec3(0.1, 0.85, 1.0), p);
-    glowColor = mix(glowColor, vec3(1.0, 0.7, 0.2), ring1 * 0.5);
+    // Gradiente térmico estelar configurable
+    vec3 glowColor = mix(ubuf.glowPrimary.rgb, ubuf.glowSecondary.rgb, p);
+    glowColor = mix(glowColor, vec3(1.0, 0.85, 0.5), ring1 * 0.35);
 
     mixedColor.rgb += glowColor * (ring1 + ring2);
 
