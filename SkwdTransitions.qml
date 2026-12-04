@@ -1,4 +1,5 @@
 import QtQuick
+import QtQuick.Effects
 import Quickshell
 import Quickshell.Io
 import Quickshell.Wayland
@@ -12,9 +13,261 @@ PluginComponent {
     property bool enabled: pluginData.enabled !== undefined ? pluginData.enabled : true
     property string effect: pluginData.effect || "slat-turn"
     property int durationMs: pluginData.durationMs || 1500
-    property real slatCount: pluginData.slatCount || 16.0
+    property real slatCount: pluginData.slatCount || 12.0
+    property bool useStudioPresetDuration: pluginData.useStudioPresetDuration !== undefined ? pluginData.useStudioPresetDuration : true
+    property string shaderQuality: pluginData.shaderQuality || "balanced"
+    readonly property bool useFastIBL: shaderQuality !== "high"
+    property real renderScale: pluginData.renderScale !== undefined ? (Number(pluginData.renderScale) || 1.0) : 1.0
+    property string studioColorMode: pluginData.studioColorMode || "original"
+
+    readonly property color themeAccentRich: Theme.isLightMode ? Theme.primary : (Theme.inversePrimary || Theme.primary)
+    readonly property color themeAccentSoft: Theme.isLightMode ? Theme.primaryContainer : Theme.primary
+    readonly property color themeSecondaryRich: Theme.secondaryContainer || Theme.secondary
+
+    property real cutoutLobes: pluginData.cutoutLobes !== undefined ? pluginData.cutoutLobes : 12.0
+    property bool cutoutMonochrome: pluginData.cutoutMonochrome !== undefined ? pluginData.cutoutMonochrome : true
+    property color cutoutBgColor: pluginData.cutoutBgColor || "#f1ebd8"
+    property color cutoutAccent1Color: pluginData.cutoutAccent1Color || "#b9c8ff"
+    property color cutoutAccent2Color: pluginData.cutoutAccent2Color || "#ff542e"
+    readonly property color effectiveCutoutBgColor: studioColorMode === "theme" ? Theme.surfaceContainer : (studioColorMode === "custom" ? cutoutBgColor : "#f1ebd8")
+    readonly property color effectiveCutoutAccent1Color: studioColorMode === "theme" ? themeAccentRich : (studioColorMode === "custom" ? cutoutAccent1Color : "#b9c8ff")
+    readonly property color effectiveCutoutAccent2Color: studioColorMode === "theme" ? themeSecondaryRich : (studioColorMode === "custom" ? cutoutAccent2Color : "#ff542e")
+
+    property color slatBgColor: pluginData.slatBgColor || "#e9e5dd"
+    property color slatEdgeColor: pluginData.slatEdgeColor || "#e9e4d8"
+    readonly property color effectiveSlatBgColor: studioColorMode === "theme" ? Theme.surface : (studioColorMode === "custom" ? slatBgColor : "#e9e5dd")
+    readonly property color effectiveSlatEdgeColor: studioColorMode === "theme" ? themeAccentRich : (studioColorMode === "custom" ? slatEdgeColor : "#e9e4d8")
+
+    property real relayZoom: pluginData.relayZoom !== undefined ? pluginData.relayZoom : 122.0
+    property color relaySeamColor: pluginData.relaySeamColor || "#f1ebd8"
+    readonly property color effectiveRelaySeamColor: studioColorMode === "theme" ? themeAccentRich : (studioColorMode === "custom" ? relaySeamColor : "#f1ebd8")
+
+    property color arcadeBgColor: pluginData.arcadeBgColor || "#0c1015"
+    property color arcadeFloorColor: pluginData.arcadeFloorColor || "#1f252c"
+    property color arcadeColumnColor: pluginData.arcadeColumnColor || "#b5bfcb"
+    property color arcadeStoneColor: pluginData.arcadeStoneColor || "#46494e"
+    readonly property color effectiveArcadeBgColor: studioColorMode === "theme" ? Theme.surface : (studioColorMode === "custom" ? arcadeBgColor : "#0c1015")
+    readonly property color effectiveArcadeFloorColor: studioColorMode === "theme" ? Theme.surfaceContainerHigh : (studioColorMode === "custom" ? arcadeFloorColor : "#1f252c")
+    readonly property color effectiveArcadeColumnColor: studioColorMode === "theme" ? themeAccentRich : (studioColorMode === "custom" ? arcadeColumnColor : "#b5bfcb")
+    readonly property color effectiveArcadeStoneColor: studioColorMode === "theme" ? themeSecondaryRich : (studioColorMode === "custom" ? arcadeStoneColor : "#46494e")
+
+    property color heartFillColor: pluginData.heartFillColor || "#e94b42"
+    property color heartBorderColor: pluginData.heartBorderColor || "#ffbeb3"
+    property color heartFrameColor: pluginData.heartFrameColor || "#f1ebd8"
+    property color heartWashColor: pluginData.heartWashColor || "#1b1824"
+    readonly property color effectiveHeartFillColor: studioColorMode === "theme" ? themeAccentRich : (studioColorMode === "custom" ? heartFillColor : "#e94b42")
+    readonly property color effectiveHeartBorderColor: studioColorMode === "theme" ? themeAccentSoft : (studioColorMode === "custom" ? heartBorderColor : "#ffbeb3")
+    readonly property color effectiveHeartFrameColor: studioColorMode === "theme" ? Theme.surfaceContainerHighest : (studioColorMode === "custom" ? heartFrameColor : "#f1ebd8")
+    readonly property color effectiveHeartWashColor: studioColorMode === "theme" ? Theme.surface : (studioColorMode === "custom" ? heartWashColor : "#1b1824")
+
+    property real vortexTwist: pluginData.vortexTwist !== undefined ? pluginData.vortexTwist : 8.0
+    property real vortexChromatic: pluginData.vortexChromatic !== undefined ? pluginData.vortexChromatic : 100.0
+    property string vortexColorMode: pluginData.vortexColorMode || "original"
+    property color vortexGlowPrimary: pluginData.vortexGlowPrimary || "#8c33ff"
+    property color vortexGlowSecondary: pluginData.vortexGlowSecondary || "#1ad9ff"
+    readonly property color effectiveVortexGlowPrimary: vortexColorMode === "theme" ? themeAccentRich : (vortexColorMode === "custom" ? vortexGlowPrimary : "#8c33ff")
+    readonly property color effectiveVortexGlowSecondary: vortexColorMode === "theme" ? themeAccentSoft : (vortexColorMode === "custom" ? vortexGlowSecondary : "#1ad9ff")
+
+    property real glitchScale: pluginData.glitchScale !== undefined ? pluginData.glitchScale : 100.0
+    property real glitchChromatic: pluginData.glitchChromatic !== undefined ? pluginData.glitchChromatic : 100.0
+    property real glitchRows: pluginData.glitchRows !== undefined ? pluginData.glitchRows : 36.0
+
+    property string standardColorMode: pluginData.standardColorMode || "original"
+    property color standardTintColor: pluginData.standardTintColor || "#000000"
+
     property bool autoProcessAI: pluginData.autoProcessAI || false
     property string renderLayer: pluginData.renderLayer || "background"
+    property bool blurOnOverview: pluginData.blurOnOverview !== undefined ? pluginData.blurOnOverview : true
+
+    readonly property var validEffectIds: [
+        "photo-cutout",
+        "slat-turn",
+        "crop-relay",
+        "sunlit-arcade",
+        "paper-heart",
+        "voronoi-shatter",
+        "ink-splash",
+        "inkwell-drop",
+        "smoke",
+        "chromatic-bloom",
+        "plasma-flow",
+        "mosaic-tumble",
+        "pixelate",
+        "glitch-displace",
+        "parametric-glitch",
+        "heat-melt",
+        "zoom-blur-pull",
+        "crosswarp",
+        "morph",
+        "iris",
+        "circle-crop",
+        "crosshatch",
+        "directional",
+        "directional-scaled",
+        "directional-wipe",
+        "polka-dots-curtain",
+        "puzzle-right",
+        "randomsquares",
+        "pixelfade-wave",
+        "soft-warp-fade",
+        "colour-distance",
+        "crossfade",
+        "fadecolor",
+        "perlin",
+        "drawing",
+        "cosmic-vortex",
+        "glitch"
+    ]
+    readonly property var studioEffectIds: [
+        "photo-cutout",
+        "slat-turn",
+        "crop-relay",
+        "sunlit-arcade",
+        "paper-heart"
+    ]
+
+    function effectiveStandardTintColor(effectId) {
+        if (standardColorMode === "custom") {
+            return standardTintColor;
+        }
+        if (standardColorMode === "theme") {
+            if (effectId === "inkwell-drop") return themeAccentSoft;
+            return Theme.surface;
+        }
+        if (effectId === "ink-splash") return "#08030f";
+        if (effectId === "inkwell-drop") return "#99bff2";
+        return "#000000";
+    }
+    readonly property var selectedEffects: {
+        const raw = pluginData.selectedEffects;
+        const valid = [];
+        if (Array.isArray(raw)) {
+            for (let i = 0; i < raw.length; i++) {
+                const id = String(raw[i]);
+                if (validEffectIds.indexOf(id) !== -1 && valid.indexOf(id) === -1) {
+                    valid.push(id);
+                }
+            }
+        }
+        if (valid.length > 0) {
+            return valid;
+        }
+        if (pluginData.effect === "random") {
+            return studioEffectIds;
+        }
+        if (pluginData.effect && validEffectIds.indexOf(pluginData.effect) !== -1) {
+            return [pluginData.effect];
+        }
+        return ["slat-turn"];
+    }
+    readonly property bool hasEnvStudioSelected: selectedEffects.indexOf("slat-turn") !== -1 || selectedEffects.indexOf("sunlit-arcade") !== -1
+
+    function isStudioEffect(id) {
+        return studioEffectIds.indexOf(id) !== -1;
+    }
+
+    function needsStudioEnv(id) {
+        return id === "slat-turn" || id === "sunlit-arcade";
+    }
+
+    function studioPresetSec(id) {
+        switch (id) {
+        case "photo-cutout":
+            return 3.4;
+        case "slat-turn":
+            return 3.4;
+        case "crop-relay":
+            return 3.0;
+        case "sunlit-arcade":
+            return 3.1;
+        case "paper-heart":
+            return 3.9;
+        default:
+            return 3.4;
+        }
+    }
+
+    function pickNextEffect(lastUsed) {
+        const pool = selectedEffects;
+        if (!pool || pool.length === 0) return "slat-turn";
+        if (pool.length === 1) return pool[0];
+        const candidates = [];
+        for (let i = 0; i < pool.length; i++) {
+            if (pool[i] !== lastUsed) {
+                candidates.push(pool[i]);
+            }
+        }
+        const pickFrom = candidates.length > 0 ? candidates : pool;
+        return pickFrom[Math.floor(Math.random() * pickFrom.length)];
+    }
+
+    property int drawingDurationMs: pluginData.drawingDurationMs || 4500
+    property string drawingInkStyle: pluginData.drawingInkStyle || "plain"
+    property color drawingPaperColor: pluginData.drawingPaperColor || "#f2ece0"
+    property color drawingInkColor: pluginData.drawingInkColor || "#1a1a1a"
+    property string drawingFallback: pluginData.drawingFallback || "crossfade"
+    property string drawingDevice: pluginData.drawingDevice || "auto"
+
+    property real drawingSketchRatio: pluginData.drawingSketchRatio !== undefined ? pluginData.drawingSketchRatio : 64.0
+    property string drawingPaperMode: pluginData.drawingPaperMode || "custom"
+    property real drawingPaperGrain: pluginData.drawingPaperGrain !== undefined ? pluginData.drawingPaperGrain : 0.0
+    property real drawingInkIntensity: pluginData.drawingInkIntensity !== undefined ? pluginData.drawingInkIntensity : 100.0
+    property real drawingDryMs: pluginData.drawingDryMs !== undefined ? pluginData.drawingDryMs : 400.0
+    property string drawingRevealStyle: pluginData.drawingRevealStyle || "liquid"
+    property real drawingRefraction: pluginData.drawingRefraction !== undefined ? pluginData.drawingRefraction : 100.0
+    property real drawingLobes: pluginData.drawingLobes !== undefined ? pluginData.drawingLobes : 3.0
+    property real drawingRainbowSpeed: pluginData.drawingRainbowSpeed !== undefined ? pluginData.drawingRainbowSpeed : 100.0
+    property string drawingFocusMode: pluginData.drawingFocusMode || "ai"
+
+    property string drawingModelProfile: pluginData.drawingModelProfile || "full"
+    property string drawingChoreography: pluginData.drawingChoreography || "subject-first"
+    property int drawingPenCount: pluginData.drawingPenCount !== undefined ? pluginData.drawingPenCount : 5
+    property string drawingDetailLevel: pluginData.drawingDetailLevel || "full"
+
+    property real previewNonce: pluginData.previewNonce !== undefined ? pluginData.previewNonce : 0.0
+    property real lastPreviewNonce: 0.0
+    property bool _previewInitialized: false
+
+    signal previewRequested
+
+    readonly property color effectivePaperColor: {
+        switch (drawingPaperMode) {
+        case "theme":
+            return Theme.surface;
+        case "light":
+            return "#f2ece0";
+        case "dark":
+            return "#16161a";
+        default:
+            return drawingPaperColor;
+        }
+    }
+
+    readonly property color effectiveInkColor: {
+        switch (drawingPaperMode) {
+        case "theme":
+            return Theme.surfaceText;
+        case "light":
+            return "#1a1a1a";
+        case "dark":
+            return "#e8e4dc";
+        default:
+            return drawingInkColor;
+        }
+    }
+
+    readonly property real revealStyleIndex: {
+        switch (drawingRevealStyle) {
+        case "bloom":
+            return 1.0;
+        case "watercolor":
+            return 2.0;
+        default:
+            return 0.0;
+        }
+    }
+
+    readonly property string prepBin: String(Qt.resolvedUrl("./tools/dms-draw-prep/target/release/dms-draw-prep")).replace("file://", "")
 
     readonly property var effectiveLayer: {
         switch (renderLayer) {
@@ -29,17 +282,113 @@ PluginComponent {
         }
     }
 
+    property string activePrepPath: ""
+    property string pendingPrepPath: ""
+    property var _preppedPaths: ({})
+
+    onDrawingModelProfileChanged: _preppedPaths = ({})
+    onDrawingChoreographyChanged: _preppedPaths = ({})
+    onDrawingPenCountChanged: _preppedPaths = ({})
+    onDrawingDetailLevelChanged: _preppedPaths = ({})
+
+    Component.onCompleted: {
+        lastPreviewNonce = previewNonce;
+        _previewInitialized = true;
+    }
+
+    onPreviewNonceChanged: {
+        if (!_previewInitialized) {
+            lastPreviewNonce = previewNonce;
+            return;
+        }
+        if (previewNonce > 0 && previewNonce !== lastPreviewNonce) {
+            lastPreviewNonce = previewNonce;
+            root.previewRequested();
+        }
+    }
+
+    function stripFileScheme(path) {
+        if (!path) return "";
+        return path.startsWith("file://") ? path.substring(7) : path;
+    }
+
+    function toFileUrl(path) {
+        if (!path) return "";
+        if (path.startsWith("file://")) return path;
+        return "file://" + path.split("/").map(s => encodeURIComponent(s)).join("/");
+    }
+
+    function isVideoPath(path) {
+        const clean = stripFileScheme(path);
+        if (!clean) return false;
+        if (typeof VideoWallpaperService !== "undefined" && typeof VideoWallpaperService.isVideo === "function") {
+            return VideoWallpaperService.isVideo(clean);
+        }
+        return /\.(mp4|mkv|webm|mov|m4v|avi|ogv)$/i.test(clean);
+    }
+
+    function enqueuePrep(path) {
+        const clean = stripFileScheme(path);
+        if (!clean || clean.startsWith("#")) return;
+        if (isVideoPath(clean)) return;
+        if (root._preppedPaths[clean] === true) return;
+        if (clean === activePrepPath) return;
+        if (prepProcess.running) {
+            pendingPrepPath = clean;
+            return;
+        }
+        activePrepPath = clean;
+        prepProcess.command = [
+            root.prepBin,
+            "prep",
+            "--input", clean,
+            "--device", root.drawingDevice,
+            "--profile", root.drawingModelProfile,
+            "--choreography", root.drawingChoreography,
+            "--pens", String(root.drawingPenCount),
+            "--detail", root.drawingDetailLevel
+        ];
+        prepProcess.running = true;
+    }
+
     Process {
-        id: aiProcess
-        property string wallpaperPath: ""
+        id: prepProcess
 
-        command: ["python3", String(Qt.resolvedUrl("./scripts/draw_extractor.py")).replace("file://", ""), "--input", wallpaperPath]
-
-        stdout: StdioCollector {
-            onStreamFinished: {
-                if (text.trim()) {
-                    console.info("DmsSkwdTransitions AI Extractor:", text.trim());
+        stdout: SplitParser {
+            splitMarker: "\n"
+            onRead: line => {
+                const trimmed = line.trim();
+                if (!trimmed) return;
+                try {
+                    const msg = JSON.parse(trimmed);
+                    if (msg.event === "result") {
+                        if (root.activePrepPath) {
+                            const updated = Object.assign({}, root._preppedPaths);
+                            updated[root.activePrepPath] = true;
+                            root._preppedPaths = updated;
+                        }
+                        console.info("DmsSkwdTransitions prep finished:", msg.sha256, "backend:", msg.backend, "cached:", msg.cached);
+                    }
+                } catch (e) {
                 }
+            }
+        }
+
+        stderr: SplitParser {
+            splitMarker: "\n"
+            onRead: line => {
+                if (line.trim()) {
+                    console.info("DmsSkwdTransitions prep:", line.trim());
+                }
+            }
+        }
+
+        onExited: (exitCode, exitStatus) => {
+            root.activePrepPath = "";
+            if (root.pendingPrepPath !== "") {
+                const nextPath = root.pendingPrepPath;
+                root.pendingPrepPath = "";
+                root.enqueuePrep(nextPath);
             }
         }
     }
@@ -63,65 +412,400 @@ PluginComponent {
                 anchors.right: true
 
                 color: "transparent"
-                visible: isTransitioning
+                visible: (isPreparing || isTransitioning) && !surfaceBounce
+                updatesEnabled: isPreparing || isTransitioning
 
                 Region {
                     id: emptyRegion
                 }
                 mask: emptyRegion
 
-                readonly property string currentScreenWallpaper: SessionData.getMonitorWallpaper(modelData.name) || SessionData.wallpaperPath || ""
+                readonly property string currentScreenWallpaper: typeof SessionData.getMonitorWallpaperImage === "function"
+                    ? (SessionData.getMonitorWallpaperImage(modelData.name) || "")
+                    : (SessionData.getMonitorWallpaper(modelData.name) || SessionData.wallpaperPath || "")
                 property string lastWallpaper: ""
                 property string targetWallpaper: ""
+                property string pendingTargetWallpaper: ""
+                property string checkingPath: ""
+                property string activeEffect: root.selectedEffects[0] || "slat-turn"
+                property string lastPickedEffect: ""
+                readonly property bool activeNeedsStudioEnv: !root.useFastIBL && root.needsStudioEnv(activeEffect)
+                readonly property int renderW: Math.max(1, Math.round(modelData.width * root.renderScale))
+                readonly property int renderH: Math.max(1, Math.round(modelData.height * root.renderScale))
                 property real transitionProgress: 0.0
                 property bool isTransitioning: false
+                property bool isPreparing: false
+                property bool waitingForImages: false
+                property bool waitingForFirstEffectFrame: false
+                property int _effectReadyFrames: 0
+                property int requestId: 0
+                property int activeCheckRequestId: 0
+                property bool surfaceBounce: false
+                property bool _wedgeBounced: false
+                property bool drawingHasCache: false
+                readonly property url lastWallpaperUrl: root.toFileUrl(lastWallpaper)
+                readonly property url targetWallpaperUrl: root.toFileUrl(targetWallpaper)
+                property url drawingTexPath: ""
+                property url timingTexPath: ""
                 property real drawOriginX: 0.5
                 property real drawOriginY: 0.38
+                property real activeDurationSec: 1.5
+                readonly property bool screenOccludedByFullscreen: root.renderLayer !== "overlay" && (
+                    (CompositorService.isNiri
+                        && !CompositorService.overviewActiveOnScreen(modelData.name)
+                        && CompositorService.visibleNiriFullscreenToplevelOnScreen(modelData))
+                    || (!CompositorService.isNiri && CompositorService.fullscreenToplevelOnScreen(modelData))
+                )
+                readonly property bool overviewBlurActive: CompositorService.isNiri && root.blurOnOverview && SettingsData.blurWallpaperOnOverview && NiriService.inOverview && (isPreparing || isTransitioning)
+
+                function invalidate() {
+                    if (screenOccludedByFullscreen || !(isPreparing || isTransitioning)) {
+                        wedgeWatchdog.stop();
+                        return;
+                    }
+                    contentRoot.backingWindow?.update();
+                    if (!_wedgeBounced && !IdleService.isShellLocked) {
+                        wedgeWatchdog.restart();
+                    }
+                }
+
+                onIsPreparingChanged: invalidate()
+                onIsTransitioningChanged: invalidate()
+                onOverviewBlurActiveChanged: invalidate()
+                onScreenOccludedByFullscreenChanged: {
+                    if (screenOccludedByFullscreen) {
+                        wedgeWatchdog.stop();
+                        if (isPreparing || isTransitioning) {
+                            cancelTransition(true);
+                        }
+                    } else {
+                        _wedgeBounced = false;
+                    }
+                }
 
                 Component.onCompleted: {
-                    if (currentScreenWallpaper) {
+                    if (currentScreenWallpaper && !root.isVideoPath(currentScreenWallpaper)) {
                         lastWallpaper = currentScreenWallpaper;
                     }
+                }
+
+                Timer {
+                    id: wedgeWatchdog
+                    interval: 3000
+                    repeat: false
+                    onTriggered: {
+                        if (!contentRoot.backingWindow || !transWindow.visible || transWindow.screenOccludedByFullscreen || IdleService.isShellLocked) {
+                            return;
+                        }
+                        console.warn("DmsSkwdTransitions: no frame swapped on", transWindow.modelData.name, "since last invalidate, cancelling transition");
+                        transWindow._wedgeBounced = true;
+                        transWindow.cancelTransition(true);
+                    }
+                }
+
+                function cancelTransition(commitTarget) {
+                    springAnim.running = false;
+                    imageLoadTimeoutTimer.stop();
+                    firstFrameSafetyTimer.stop();
+                    animTimeoutTimer.stop();
+                    waitingForImages = false;
+                    waitingForFirstEffectFrame = false;
+                    isTransitioning = false;
+                    isPreparing = false;
+                    drawingHasCache = false;
+                    drawingTexPath = "";
+                    timingTexPath = "";
+                    transitionProgress = 0.0;
+                    if (commitTarget && targetWallpaper && !targetWallpaper.startsWith("#") && !root.isVideoPath(targetWallpaper)) {
+                        lastWallpaper = targetWallpaper;
+                    }
+                    invalidate();
+                }
+
+                function scheduleEffectSources() {
+                    srcPrevious.scheduleUpdate();
+                    srcTarget.scheduleUpdate();
+                    if (activeNeedsStudioEnv) {
+                        srcStudioEnv.scheduleUpdate();
+                    }
+                    if (drawingHasCache) {
+                        srcDrawing.scheduleUpdate();
+                        srcTiming.scheduleUpdate();
+                    }
+                }
+
+                function beginImageWait() {
+                    waitingForImages = true;
+                    imageLoadTimeoutTimer.restart();
+                    checkImagesReady();
+                }
+
+                function beginAnimationAfterFirstFrame() {
+                    if (!waitingForFirstEffectFrame) return;
+                    waitingForFirstEffectFrame = false;
+                    firstFrameSafetyTimer.stop();
+                    isPreparing = false;
+                    springAnim.startSpring();
+                    invalidate();
+                }
+
+                function checkImagesReady() {
+                    if (!waitingForImages) return;
+                    const expectedPrev = transWindow.lastWallpaperUrl.toString();
+                    const expectedTarget = transWindow.targetWallpaperUrl.toString();
+                    if (expectedPrev && imgPrevious.status === Image.Error) {
+                        cancelTransition(!!expectedTarget && imgTarget.status !== Image.Error && !root.isVideoPath(targetWallpaper));
+                        return;
+                    }
+                    if (expectedPrev && (imgPrevious.status !== Image.Ready || imgPrevious.source.toString() !== expectedPrev)) {
+                        return;
+                    }
+                    if (!expectedTarget || imgTarget.status === Image.Error) {
+                        cancelTransition(false);
+                        return;
+                    }
+                    if (drawingHasCache) {
+                        if (imgDrawing.status === Image.Error || imgTiming.status === Image.Error) {
+                            drawingHasCache = false;
+                            drawingTexPath = "";
+                            timingTexPath = "";
+                            applyUncachedFallback(targetWallpaper);
+                            return;
+                        }
+                        if (imgDrawing.status !== Image.Ready || imgTiming.status !== Image.Ready
+                                || imgDrawing.source.toString() !== transWindow.drawingTexPath.toString()
+                                || imgTiming.source.toString() !== transWindow.timingTexPath.toString()) {
+                            return;
+                        }
+                    }
+                    if (imgTarget.status !== Image.Ready || imgTarget.source.toString() !== expectedTarget) {
+                        return;
+                    }
+                    if (activeNeedsStudioEnv) {
+                        if (imgStudioEnv.status === Image.Error) {
+                            console.warn("DmsSkwdTransitions: failed to load studio_environment.png");
+                            cancelTransition(true);
+                            return;
+                        }
+                        if (imgStudioEnv.status !== Image.Ready) {
+                            return;
+                        }
+                    }
+                    waitingForImages = false;
+                    imageLoadTimeoutTimer.stop();
+                    transitionProgress = 0.0;
+                    isTransitioning = true;
+                    scheduleEffectSources();
+                    waitingForFirstEffectFrame = true;
+                    _effectReadyFrames = 2;
+                    firstFrameSafetyTimer.restart();
+                    invalidate();
+                }
+
+                function triggerTransition(prevPath, nextPath, isPreview) {
+                    if (!nextPath || nextPath.startsWith("#") || root.isVideoPath(nextPath)) return;
+
+                    if (screenOccludedByFullscreen) {
+                        if (root.autoProcessAI && !isPreview) {
+                            root.enqueuePrep(nextPath);
+                        }
+                        lastWallpaper = nextPath;
+                        targetWallpaper = nextPath;
+                        return;
+                    }
+
+                    requestId += 1;
+                    _wedgeBounced = false;
+                    springAnim.running = false;
+                    imageLoadTimeoutTimer.stop();
+                    firstFrameSafetyTimer.stop();
+                    animTimeoutTimer.stop();
+                    waitingForImages = false;
+                    waitingForFirstEffectFrame = false;
+                    isPreparing = true;
+                    isTransitioning = false;
+                    transitionProgress = 0.0;
+
+                    if (prevPath && !prevPath.startsWith("#") && !root.isVideoPath(prevPath)) {
+                        lastWallpaper = prevPath;
+                    }
+
+                    invalidate();
+
+                    const chosenEffect = root.pickNextEffect(lastPickedEffect);
+                    lastPickedEffect = chosenEffect;
+
+                    if (chosenEffect === "drawing") {
+                        pendingTargetWallpaper = nextPath;
+                        checkingPath = root.stripFileScheme(nextPath);
+                        activeCheckRequestId = requestId;
+                        checkProcess.running = false;
+                        checkProcess.command = [root.prepBin, "check", "--input", checkingPath];
+                        checkProcess.running = true;
+                        return;
+                    }
+
+                    if (root.autoProcessAI && !isPreview) {
+                        root.enqueuePrep(nextPath);
+                    }
+
+                    drawingHasCache = false;
+                    drawingTexPath = "";
+                    timingTexPath = "";
+                    targetWallpaper = nextPath;
+                    activeEffect = chosenEffect;
+                    if (root.isStudioEffect(chosenEffect) && root.useStudioPresetDuration) {
+                        activeDurationSec = root.studioPresetSec(chosenEffect);
+                    } else {
+                        activeDurationSec = Math.max(root.durationMs / 1000.0, 0.2);
+                    }
+                    beginImageWait();
                 }
 
                 onCurrentScreenWallpaperChanged: {
                     if (!root.enabled) return;
                     const newPath = currentScreenWallpaper;
-                    if (!newPath || newPath.startsWith("#")) return;
+                    if (!newPath || newPath.startsWith("#") || root.isVideoPath(newPath)) return;
 
                     if (!lastWallpaper) {
                         lastWallpaper = newPath;
                         return;
                     }
 
-                    if (newPath === lastWallpaper) return;
+                    if (newPath === lastWallpaper && !isTransitioning && !isPreparing) return;
 
-                    if (isTransitioning) {
-                        springAnim.running = false;
-                        lastWallpaper = targetWallpaper;
+                    const prev = (isTransitioning && targetWallpaper) ? targetWallpaper : lastWallpaper;
+                    triggerTransition(prev, newPath, false);
+                }
+
+                Connections {
+                    target: root
+                    function onPreviewRequested() {
+                        const wp = transWindow.currentScreenWallpaper || transWindow.lastWallpaper;
+                        if (!wp || wp.startsWith("#") || root.isVideoPath(wp)) return;
+                        transWindow.triggerTransition(wp, wp, true);
                     }
+                }
 
-                    targetWallpaper = newPath;
-                    isTransitioning = true;
-                    drawOriginX = 0.35 + Math.random() * 0.3;
-                    drawOriginY = 0.25 + Math.random() * 0.3;
-
+                function applyUncachedFallback(checkedRawPath) {
                     if (root.autoProcessAI) {
-                        aiProcess.wallpaperPath = newPath;
-                        aiProcess.running = true;
+                        root.enqueuePrep(checkedRawPath);
                     }
 
-                    startDelayTimer.restart();
+                    if (root.drawingFallback === "none") {
+                        targetWallpaper = checkedRawPath;
+                        cancelTransition(true);
+                        return;
+                    }
+
+                    targetWallpaper = checkedRawPath;
+                    drawingHasCache = false;
+                    drawingTexPath = "";
+                    timingTexPath = "";
+                    if (root.drawingFallback === "slat-turn") {
+                        activeEffect = "slat-turn";
+                        activeDurationSec = root.useStudioPresetDuration ? root.studioPresetSec("slat-turn") : Math.max(root.durationMs / 1000.0, 0.2);
+                    } else {
+                        activeEffect = "drawing";
+                        activeDurationSec = Math.max(root.durationMs / 1000.0, 0.3);
+                    }
+                    beginImageWait();
+                }
+
+                Process {
+                    id: checkProcess
+
+                    stdout: StdioCollector {
+                        onStreamFinished: {
+                            if (transWindow.activeCheckRequestId !== transWindow.requestId) {
+                                return;
+                            }
+                            const checkedRaw = transWindow.pendingTargetWallpaper;
+                            if (!checkedRaw || root.stripFileScheme(checkedRaw) !== transWindow.checkingPath) {
+                                return;
+                            }
+
+                            try {
+                                const res = JSON.parse(text.trim());
+                                if (res.hit && res.drawing_path && res.timing_path) {
+                                    const meta = res.meta || {};
+                                    if (root.drawingFocusMode === "center") {
+                                        transWindow.drawOriginX = 0.5;
+                                        transWindow.drawOriginY = 0.5;
+                                    } else if (root.drawingFocusMode === "random") {
+                                        transWindow.drawOriginX = 0.25 + Math.random() * 0.5;
+                                        transWindow.drawOriginY = 0.25 + Math.random() * 0.5;
+                                    } else {
+                                        const fx = (meta.focus && meta.focus.length >= 2) ? meta.focus[0] : 0.5;
+                                        const fy = (meta.focus && meta.focus.length >= 2) ? meta.focus[1] : 0.38;
+                                        const imgW = (meta.width && meta.width > 0) ? meta.width : transWindow.modelData.width;
+                                        const imgH = (meta.height && meta.height > 0) ? meta.height : transWindow.modelData.height;
+                                        const scrW = transWindow.modelData.width;
+                                        const scrH = transWindow.modelData.height;
+                                        const scale = Math.max(scrW / imgW, scrH / imgH);
+                                        const scaledW = imgW * scale;
+                                        const scaledH = imgH * scale;
+                                        const offX = (scaledW - scrW) * 0.5;
+                                        const offY = (scaledH - scrH) * 0.5;
+
+                                        transWindow.drawOriginX = Math.max(0.0, Math.min(1.0, (fx * scaledW - offX) / scrW));
+                                        transWindow.drawOriginY = Math.max(0.0, Math.min(1.0, (fy * scaledH - offY) / scrH));
+                                    }
+
+                                    transWindow.drawingTexPath = root.toFileUrl(res.drawing_path);
+                                    transWindow.timingTexPath = root.toFileUrl(res.timing_path);
+                                    transWindow.drawingHasCache = true;
+                                    transWindow.targetWallpaper = checkedRaw;
+                                    transWindow.activeEffect = "drawing";
+                                    transWindow.activeDurationSec = Math.max(root.drawingDurationMs / 1000.0, 1.5);
+                                    transWindow.beginImageWait();
+                                    return;
+                                }
+                            } catch (e) {
+                            }
+
+                            transWindow.applyUncachedFallback(checkedRaw);
+                        }
+                    }
+
+                    onExited: (exitCode, exitStatus) => {
+                        if (exitCode !== 0) {
+                            if (transWindow.activeCheckRequestId !== transWindow.requestId) {
+                                return;
+                            }
+                            const checkedRaw = transWindow.pendingTargetWallpaper;
+                            if (checkedRaw && root.stripFileScheme(checkedRaw) === transWindow.checkingPath && !transWindow.isTransitioning && !transWindow.waitingForImages) {
+                                transWindow.applyUncachedFallback(checkedRaw);
+                            }
+                        }
+                    }
                 }
 
                 Timer {
-                    id: startDelayTimer
-                    interval: 32
+                    id: imageLoadTimeoutTimer
+                    interval: 1500
                     repeat: false
-                    onTriggered: springAnim.startSpring()
+                    onTriggered: transWindow.cancelTransition(true)
                 }
 
-                // Motor físico y cinemático de transiciones
+                Timer {
+                    id: firstFrameSafetyTimer
+                    interval: 200
+                    repeat: false
+                    onTriggered: transWindow.beginAnimationAfterFirstFrame()
+                }
+
+                Timer {
+                    id: animTimeoutTimer
+                    repeat: false
+                    onTriggered: {
+                        if (transWindow.isTransitioning || springAnim.running) {
+                            console.warn("DmsSkwdTransitions: animation timed out on", transWindow.modelData.name, "- resetting transition");
+                            transWindow.cancelTransition(true);
+                        }
+                    }
+                }
+
                 FrameAnimation {
                     id: springAnim
                     running: false
@@ -136,30 +820,33 @@ PluginComponent {
                         velocity = 0.0;
                         elapsedTime = 0.0;
                         transWindow.transitionProgress = 0.0;
+                        animTimeoutTimer.interval = Math.round(transWindow.activeDurationSec * 1000) + 2500;
+                        animTimeoutTimer.restart();
                         running = true;
                     }
 
                     onTriggered: {
                         const dt = Math.min(frameTime > 0.0 ? frameTime : 0.016, 0.05);
 
-                        if (root.effect === "drawing") {
-                            // Curva cinemática deliberada de 4.5s mínimo para dibujo progresivo y acuarela
-                            const totalDuration = Math.max(root.durationMs / 1000.0, 4.5);
+                        if (transWindow.activeEffect !== "cosmic-vortex" && transWindow.activeEffect !== "glitch") {
                             elapsedTime += dt;
-                            const t = Math.min(elapsedTime / totalDuration, 1.0);
-
-                            // InOutQuad suave para que el lápiz trace visiblemente y la acuarela fluya
-                            const eased = t < 0.5 ? 2.0 * t * t : 1.0 - Math.pow(-2.0 * t + 2.0, 2) / 2.0;
-                            transWindow.transitionProgress = eased;
+                            const t = Math.min(elapsedTime / transWindow.activeDurationSec, 1.0);
+                            transWindow.transitionProgress = t;
 
                             if (t >= 1.0) {
                                 transWindow.transitionProgress = 1.0;
                                 running = false;
+                                animTimeoutTimer.stop();
                                 transWindow.isTransitioning = false;
+                                transWindow.isPreparing = false;
                                 transWindow.lastWallpaper = transWindow.targetWallpaper;
+                                transWindow.drawingHasCache = false;
+                                transWindow.drawingTexPath = "";
+                                transWindow.timingTexPath = "";
+                                transWindow.invalidate();
                             }
                         } else {
-                            // Ecuación de resorte críticamente amortiguado de skwd-wall: omega = 6.64 / seg
+                            // Critically damped spring from skwd-wall: omega = 6.64 / sec
                             const durationSec = Math.max(root.durationMs / 1000.0, 0.2);
                             const omega = 6.64 / durationSec;
                             const k = omega * omega;
@@ -179,67 +866,239 @@ PluginComponent {
                             if (Math.abs(currentX - targetVal) < 0.002 && Math.abs(velocity) < 0.01) {
                                 transWindow.transitionProgress = 1.0;
                                 running = false;
+                                animTimeoutTimer.stop();
                                 transWindow.isTransitioning = false;
+                                transWindow.isPreparing = false;
                                 transWindow.lastWallpaper = transWindow.targetWallpaper;
+                                transWindow.drawingHasCache = false;
+                                transWindow.drawingTexPath = "";
+                                transWindow.timingTexPath = "";
+                                transWindow.invalidate();
                             }
                         }
                     }
                 }
 
                 Item {
+                    id: contentRoot
                     anchors.fill: parent
+
+                    readonly property var backingWindow: Window.window
+
+                    Connections {
+                        target: contentRoot.backingWindow
+                        function onVisibleChanged() {
+                            if (transWindow.visible && (transWindow.isPreparing || transWindow.isTransitioning)) {
+                                if (transWindow.isTransitioning) {
+                                    transWindow.scheduleEffectSources();
+                                }
+                                transWindow.invalidate();
+                            }
+                        }
+                        function onFrameSwapped() {
+                            transWindow._wedgeBounced = false;
+                            wedgeWatchdog.stop();
+                            if (transWindow.waitingForFirstEffectFrame) {
+                                if (transWindow._effectReadyFrames === 2) {
+                                    transWindow.scheduleEffectSources();
+                                }
+                                if (transWindow._effectReadyFrames > 0) {
+                                    transWindow._effectReadyFrames--;
+                                }
+                                if (transWindow._effectReadyFrames <= 0) {
+                                    transWindow.beginAnimationAfterFirstFrame();
+                                } else {
+                                    transWindow.invalidate();
+                                }
+                            }
+                        }
+                    }
 
                     Image {
                         id: imgPrevious
-                        anchors.fill: parent
                         width: modelData.width
                         height: modelData.height
                         sourceSize: Qt.size(modelData.width, modelData.height)
-                        source: transWindow.lastWallpaper ? (transWindow.lastWallpaper.startsWith("file://") ? transWindow.lastWallpaper : "file://" + transWindow.lastWallpaper) : ""
+                        source: transWindow.lastWallpaperUrl
                         fillMode: Image.PreserveAspectCrop
-                        asynchronous: false
+                        asynchronous: true
+                        retainWhileLoading: true
                         cache: true
+                        onStatusChanged: {
+                            if (status === Image.Ready) {
+                                srcPrevious.scheduleUpdate();
+                                transWindow.checkImagesReady();
+                            }
+                        }
                     }
 
                     ShaderEffectSource {
                         id: srcPrevious
-                        anchors.fill: parent
+                        width: 0
+                        height: 0
                         sourceItem: imgPrevious
                         hideSource: true
-                        live: transWindow.isTransitioning
+                        live: false
                         textureSize: Qt.size(modelData.width, modelData.height)
                     }
 
                     Image {
                         id: imgTarget
-                        anchors.fill: parent
                         width: modelData.width
                         height: modelData.height
                         sourceSize: Qt.size(modelData.width, modelData.height)
-                        source: transWindow.targetWallpaper ? (transWindow.targetWallpaper.startsWith("file://") ? transWindow.targetWallpaper : "file://" + transWindow.targetWallpaper) : ""
+                        source: transWindow.targetWallpaperUrl
                         fillMode: Image.PreserveAspectCrop
-                        asynchronous: false
+                        asynchronous: true
+                        retainWhileLoading: true
                         cache: true
+                        onStatusChanged: transWindow.checkImagesReady()
                     }
 
                     ShaderEffectSource {
                         id: srcTarget
-                        anchors.fill: parent
+                        width: 0
+                        height: 0
                         sourceItem: imgTarget
                         hideSource: true
-                        live: transWindow.isTransitioning
+                        live: false
                         textureSize: Qt.size(modelData.width, modelData.height)
                     }
 
-                    Loader {
-                        id: effectLoader
+                    Image {
+                        id: imgDrawing
+                        width: modelData.width
+                        height: modelData.height
+                        sourceSize: Qt.size(modelData.width, modelData.height)
+                        source: transWindow.drawingHasCache ? transWindow.drawingTexPath : ""
+                        fillMode: Image.PreserveAspectCrop
+                        asynchronous: true
+                        retainWhileLoading: false
+                        cache: false
+                        smooth: true
+                        onStatusChanged: transWindow.checkImagesReady()
+                    }
+
+                    ShaderEffectSource {
+                        id: srcDrawing
+                        width: 0
+                        height: 0
+                        sourceItem: imgDrawing
+                        hideSource: true
+                        live: false
+                        textureSize: Qt.size(modelData.width, modelData.height)
+                    }
+
+                    Image {
+                        id: imgTiming
+                        width: modelData.width
+                        height: modelData.height
+                        sourceSize: Qt.size(modelData.width, modelData.height)
+                        source: transWindow.drawingHasCache ? transWindow.timingTexPath : ""
+                        fillMode: Image.PreserveAspectCrop
+                        asynchronous: true
+                        retainWhileLoading: false
+                        cache: false
+                        smooth: false
+                        onStatusChanged: transWindow.checkImagesReady()
+                    }
+
+                    ShaderEffectSource {
+                        id: srcTiming
+                        width: 0
+                        height: 0
+                        sourceItem: imgTiming
+                        hideSource: true
+                        live: false
+                        textureSize: Qt.size(modelData.width, modelData.height)
+                        smooth: false
+                    }
+
+                    Image {
+                        id: imgStudioEnv
+                        width: 1536
+                        height: 1024
+                        sourceSize: Qt.size(1536, 1024)
+                        source: (!root.useFastIBL && (root.hasEnvStudioSelected || transWindow.activeNeedsStudioEnv))
+                            ? Qt.resolvedUrl("./shaders/assets/studio_environment.png")
+                            : ""
+                        asynchronous: true
+                        cache: true
+                        smooth: false
+                        onStatusChanged: transWindow.checkImagesReady()
+                    }
+
+                    ShaderEffectSource {
+                        id: srcStudioEnv
+                        width: 0
+                        height: 0
+                        sourceItem: imgStudioEnv
+                        hideSource: true
+                        live: false
+                        smooth: false
+                        textureSize: Qt.size(1536, 1024)
+                    }
+
+                    Item {
+                        id: visualStage
                         anchors.fill: parent
-                        active: transWindow.isTransitioning
-                        sourceComponent: root.effect === "cosmic-vortex" ? cosmicVortexComp
-                                       : root.effect === "sunlit-arcade" ? sunlitArcadeComp
-                                       : root.effect === "glitch" ? glitchComp
-                                       : root.effect === "drawing" ? drawingComp
-                                       : slatTurnComp
+
+                        Image {
+                            id: coverImage
+                            anchors.fill: parent
+                            visible: transWindow.isPreparing
+                            source: transWindow.lastWallpaperUrl
+                            sourceSize: Qt.size(modelData.width, modelData.height)
+                            fillMode: Image.PreserveAspectCrop
+                            asynchronous: false
+                            cache: true
+                        }
+
+                        Loader {
+                            id: effectLoader
+                            anchors.fill: parent
+                            active: transWindow.isTransitioning
+                            layer.enabled: root.renderScale < 0.99
+                            layer.smooth: true
+                            layer.textureSize: Qt.size(transWindow.renderW, transWindow.renderH)
+                            sourceComponent: {
+                                switch (transWindow.activeEffect) {
+                                case "photo-cutout":
+                                    return photoCutoutComp;
+                                case "slat-turn":
+                                    return slatTurnComp;
+                                case "crop-relay":
+                                    return cropRelayComp;
+                                case "sunlit-arcade":
+                                    return sunlitArcadeComp;
+                                case "paper-heart":
+                                    return paperHeartComp;
+                                case "drawing":
+                                    return drawingComp;
+                                case "cosmic-vortex":
+                                    return cosmicVortexComp;
+                                case "glitch":
+                                    return glitchComp;
+                                default:
+                                    return standardComp;
+                                }
+                            }
+                        }
+                    }
+
+                    Loader {
+                        id: overviewBlurLoader
+                        anchors.fill: parent
+                        active: transWindow.overviewBlurActive
+
+                        sourceComponent: MultiEffect {
+                            anchors.fill: parent
+                            source: visualStage
+                            blurEnabled: true
+                            blur: 0.8
+                            blurMax: 75
+                            autoPaddingEnabled: false
+                        }
                     }
 
                     Component {
@@ -249,18 +1108,73 @@ PluginComponent {
                             property variant source1: srcPrevious
                             property variant source2: srcTarget
                             property real progress: transWindow.transitionProgress
-                            property real twistStrength: 8.0
-                            property real chromatic: 1.0
+                            property real twistStrength: root.vortexTwist
+                            property real chromatic: root.vortexChromatic / 100.0
                             property real fillMode: 2.0
-                            property real imageWidth1: modelData.width
-                            property real imageHeight1: modelData.height
-                            property real imageWidth2: modelData.width
-                            property real imageHeight2: modelData.height
-                            property real screenWidth: modelData.width
-                            property real screenHeight: modelData.height
+                            property real imageWidth1: transWindow.renderW
+                            property real imageHeight1: transWindow.renderH
+                            property real imageWidth2: transWindow.renderW
+                            property real imageHeight2: transWindow.renderH
+                            property real screenWidth: transWindow.renderW
+                            property real screenHeight: transWindow.renderH
                             property vector4d fillColor: Qt.vector4d(0, 0, 0, 1)
+                            property color glowPrimary: root.effectiveVortexGlowPrimary
+                            property color glowSecondary: root.effectiveVortexGlowSecondary
 
                             fragmentShader: Qt.resolvedUrl("./shaders/qsb/wp_cosmic_vortex.frag.qsb")
+                        }
+                    }
+
+                    Component {
+                        id: photoCutoutComp
+                        ShaderEffect {
+                            anchors.fill: parent
+                            property variant source1: srcPrevious
+                            property variant source2: srcTarget
+                            property real progress: transWindow.transitionProgress
+                            property real screenWidth: transWindow.renderW
+                            property real screenHeight: transWindow.renderH
+                            property real cutoutLobes: root.cutoutLobes
+                            property real cutoutMonochrome: root.cutoutMonochrome ? 1.0 : 0.0
+                            property color cutoutBgColor: root.effectiveCutoutBgColor
+                            property color cutoutAccent1Color: root.effectiveCutoutAccent1Color
+                            property color cutoutAccent2Color: root.effectiveCutoutAccent2Color
+
+                            fragmentShader: Qt.resolvedUrl("./shaders/qsb/wp_photo_cutout.frag.qsb")
+                        }
+                    }
+
+                    Component {
+                        id: cropRelayComp
+                        ShaderEffect {
+                            anchors.fill: parent
+                            property variant source1: srcPrevious
+                            property variant source2: srcTarget
+                            property real progress: transWindow.transitionProgress
+                            property real screenWidth: transWindow.renderW
+                            property real screenHeight: transWindow.renderH
+                            property real relayZoom: root.relayZoom / 100.0
+                            property color relaySeamColor: root.effectiveRelaySeamColor
+
+                            fragmentShader: Qt.resolvedUrl("./shaders/qsb/wp_crop_relay.frag.qsb")
+                        }
+                    }
+
+                    Component {
+                        id: paperHeartComp
+                        ShaderEffect {
+                            anchors.fill: parent
+                            property variant source1: srcPrevious
+                            property variant source2: srcTarget
+                            property real progress: transWindow.transitionProgress
+                            property real screenWidth: transWindow.renderW
+                            property real screenHeight: transWindow.renderH
+                            property color heartFillColor: root.effectiveHeartFillColor
+                            property color heartBorderColor: root.effectiveHeartBorderColor
+                            property color heartFrameColor: root.effectiveHeartFrameColor
+                            property color heartWashColor: root.effectiveHeartWashColor
+
+                            fragmentShader: Qt.resolvedUrl("./shaders/qsb/wp_paper_heart.frag.qsb")
                         }
                     }
 
@@ -270,17 +1184,14 @@ PluginComponent {
                             anchors.fill: parent
                             property variant source1: srcPrevious
                             property variant source2: srcTarget
+                            property variant studioEnv: root.useFastIBL ? srcPrevious : srcStudioEnv
                             property real progress: transWindow.transitionProgress
                             property real slatCount: root.slatCount
-                            property real stagger: 0.35
-                            property real fillMode: 2.0
-                            property real imageWidth1: modelData.width
-                            property real imageHeight1: modelData.height
-                            property real imageWidth2: modelData.width
-                            property real imageHeight2: modelData.height
-                            property real screenWidth: modelData.width
-                            property real screenHeight: modelData.height
-                            property vector4d fillColor: Qt.vector4d(0, 0, 0, 1)
+                            property real screenWidth: transWindow.renderW
+                            property real screenHeight: transWindow.renderH
+                            property real useFastIBL: root.useFastIBL ? 1.0 : 0.0
+                            property color slatBgColor: root.effectiveSlatBgColor
+                            property color slatEdgeColor: root.effectiveSlatEdgeColor
 
                             fragmentShader: Qt.resolvedUrl("./shaders/qsb/wp_slat_turn.frag.qsb")
                         }
@@ -292,17 +1203,15 @@ PluginComponent {
                             anchors.fill: parent
                             property variant source1: srcPrevious
                             property variant source2: srcTarget
+                            property variant studioEnv: root.useFastIBL ? srcPrevious : srcStudioEnv
                             property real progress: transWindow.transitionProgress
-                            property real rayIntensity: 1.0
-                            property real raySpeed: 1.0
-                            property real fillMode: 2.0
-                            property real imageWidth1: modelData.width
-                            property real imageHeight1: modelData.height
-                            property real imageWidth2: modelData.width
-                            property real imageHeight2: modelData.height
-                            property real screenWidth: modelData.width
-                            property real screenHeight: modelData.height
-                            property vector4d fillColor: Qt.vector4d(0, 0, 0, 1)
+                            property real screenWidth: transWindow.renderW
+                            property real screenHeight: transWindow.renderH
+                            property real useFastIBL: root.useFastIBL ? 1.0 : 0.0
+                            property color studioSurface: root.effectiveArcadeBgColor
+                            property color studioSurfaceVariant: root.effectiveArcadeFloorColor
+                            property color studioPrimaryContainer: root.effectiveArcadeColumnColor
+                            property color studioSecondaryContainer: root.effectiveArcadeStoneColor
 
                             fragmentShader: Qt.resolvedUrl("./shaders/qsb/wp_sunlit_arcade.frag.qsb")
                         }
@@ -315,18 +1224,35 @@ PluginComponent {
                             property variant source1: srcPrevious
                             property variant source2: srcTarget
                             property real progress: transWindow.transitionProgress
-                            property real glitchScale: 1.0
-                            property real chromatic: 1.0
+                            property real glitchScale: root.glitchScale / 100.0
+                            property real chromatic: root.glitchChromatic / 100.0
                             property real fillMode: 2.0
-                            property real imageWidth1: modelData.width
-                            property real imageHeight1: modelData.height
-                            property real imageWidth2: modelData.width
-                            property real imageHeight2: modelData.height
-                            property real screenWidth: modelData.width
-                            property real screenHeight: modelData.height
+                            property real imageWidth1: transWindow.renderW
+                            property real imageHeight1: transWindow.renderH
+                            property real imageWidth2: transWindow.renderW
+                            property real imageHeight2: transWindow.renderH
+                            property real screenWidth: transWindow.renderW
+                            property real screenHeight: transWindow.renderH
+                            property real glitchRows: root.glitchRows
                             property vector4d fillColor: Qt.vector4d(0, 0, 0, 1)
 
                             fragmentShader: Qt.resolvedUrl("./shaders/qsb/wp_glitch.frag.qsb")
+                        }
+                    }
+
+                    Component {
+                        id: standardComp
+                        ShaderEffect {
+                            anchors.fill: parent
+                            property variant source1: srcPrevious
+                            property variant source2: srcTarget
+                            property real progress: transWindow.transitionProgress
+                            property real screenWidth: transWindow.renderW
+                            property real screenHeight: transWindow.renderH
+                            property real useFastMode: root.useFastIBL ? 1.0 : 0.0
+                            property color tintColor: root.effectiveStandardTintColor(transWindow.activeEffect)
+
+                            fragmentShader: Qt.resolvedUrl("./shaders/qsb/wp_" + transWindow.activeEffect.replace(/-/g, "_") + ".frag.qsb")
                         }
                     }
 
@@ -336,21 +1262,26 @@ PluginComponent {
                             anchors.fill: parent
                             property variant source1: srcPrevious
                             property variant source2: srcTarget
+                            property variant drawingTex: transWindow.drawingHasCache ? srcDrawing : srcTarget
+                            property variant timingTex: transWindow.drawingHasCache ? srcTiming : srcTarget
                             property real progress: transWindow.transitionProgress
-                            property real inkDensity: 1.0
-                            property real paperShade: 0.05
-                            property real fillMode: 2.0
-                            property real imageWidth1: modelData.width
-                            property real imageHeight1: modelData.height
-                            property real imageWidth2: modelData.width
-                            property real imageHeight2: modelData.height
-                            property real screenWidth: modelData.width
-                            property real screenHeight: modelData.height
-                            property real originX: transWindow.drawOriginX
-                            property real originY: transWindow.drawOriginY
-                            property real unused1: 0.0
-                            property real unused2: 0.0
-                            property vector4d fillColor: Qt.vector4d(0, 0, 0, 1)
+                            property real durationSec: transWindow.activeDurationSec
+                            property real screenWidth: transWindow.renderW
+                            property real screenHeight: transWindow.renderH
+                            property real focusX: transWindow.drawOriginX
+                            property real focusY: transWindow.drawOriginY
+                            property real inkStyle: root.drawingInkStyle === "rainbow" ? 1.0 : 0.0
+                            property real hasCache: transWindow.drawingHasCache ? 1.0 : 0.0
+                            property real sketchRatio: root.drawingSketchRatio / 100.0
+                            property real inkIntensity: root.drawingInkIntensity / 100.0
+                            property real drySeconds: root.drawingDryMs / 1000.0
+                            property real paperGrain: root.drawingPaperGrain / 100.0
+                            property real revealStyle: root.revealStyleIndex
+                            property real refractionStrength: root.drawingRefraction / 100.0
+                            property real lobeCount: root.drawingLobes
+                            property real rainbowSpeed: root.drawingRainbowSpeed / 100.0
+                            property color paperColor: root.effectivePaperColor
+                            property color inkColor: root.effectiveInkColor
 
                             fragmentShader: Qt.resolvedUrl("./shaders/qsb/wp_drawing.frag.qsb")
                         }
