@@ -8,4 +8,5 @@ __pycache__/
 *.mp4
 *.webp
 .engram/
+.coderabbit-recovery-*/
 
