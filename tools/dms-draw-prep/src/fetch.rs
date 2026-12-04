@@ -256,8 +256,10 @@ mod tests {
     fn parses_repo_models_lock_and_generates_valid_pack_v3() {
         let lock_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models.lock.json");
         let lock = parse_lock(&lock_path).unwrap();
-        assert_eq!(lock.files.len(), 8);
+        assert_eq!(lock.files.len(), 9);
         assert!(lock.files.iter().any(|f| f.path == "lineart.onnx"));
+        assert!(lock.files.iter().any(|f| f.path == "libonnxruntime.so"));
+        assert!(lock.files.iter().all(|f| f.url.as_deref().is_some_and(|u| !u.is_empty())));
 
         let bytes = build_pack_json(&lock, "/usr/lib64/libonnxruntime.so", false).unwrap();
         let parsed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();

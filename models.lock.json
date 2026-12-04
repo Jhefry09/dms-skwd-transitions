@@ -102,7 +102,7 @@
       "role": "lineart",
       "size": 17217770,
       "sha256": "425b670481b1b48a16fe439d74a1db457656ecb3e676aaccc356c3fc2eb2369d",
-      "url": null,
+      "url": "https://github.com/Jhefry09/dms-skwd-transitions/releases/download/models-v1/lineart.onnx",
       "license": "MIT"
     },
     {
@@ -126,8 +126,16 @@
       "role": "webgpu",
       "size": 16613128,
       "sha256": "fc98b10c7d03537694ff4ea6ebca79ed3b41ca71e316dac3292257ee5f85c95d",
-      "url": null,
+      "url": "https://github.com/Jhefry09/dms-skwd-transitions/releases/download/models-v1/libonnxruntime_providers_webgpu.so",
       "optional": true,
+      "license": "MIT"
+    },
+    {
+      "path": "libonnxruntime.so",
+      "role": "runtime",
+      "size": 23736336,
+      "sha256": "184096f611d6cfff75f5d4cbaf01f76d736ab10d408d335fca0c85e5a79018db",
+      "url": "https://github.com/Jhefry09/dms-skwd-transitions/releases/download/models-v1/libonnxruntime.so",
       "license": "MIT"
     }
   ]
