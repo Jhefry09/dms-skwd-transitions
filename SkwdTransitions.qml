@@ -78,6 +78,7 @@ PluginComponent {
     property bool autoProcessAI: pluginData.autoProcessAI || false
     property string renderLayer: pluginData.renderLayer || "background"
     property bool blurOnOverview: pluginData.blurOnOverview !== undefined ? pluginData.blurOnOverview : true
+    property string sandDensity: pluginData.sandDensity || "medium"
 
     readonly property var validEffectIds: [
         "photo-cutout",
@@ -85,6 +86,15 @@ PluginComponent {
         "crop-relay",
         "sunlit-arcade",
         "paper-heart",
+        "sand-bloom",
+        "sand-maelstrom",
+        "sand-murmuration",
+        "sand-donut",
+        "sand-globe",
+        "sand-helix",
+        "sand-galaxy",
+        "sand-mobius",
+        "sand-tornado",
         "voronoi-shatter",
         "ink-splash",
         "inkwell-drop",
@@ -164,6 +174,31 @@ PluginComponent {
 
     function isStudioEffect(id) {
         return studioEffectIds.indexOf(id) !== -1;
+    }
+
+    function sandSubDiv() {
+        if (sandDensity === "low") return 2;
+        if (sandDensity === "high") return 4;
+        return 3;
+    }
+
+    function sandStyleId(id) {
+        switch (id) {
+        case "sand-bloom": return 0;
+        case "sand-maelstrom": return 4;
+        case "sand-murmuration": return 7;
+        case "sand-donut": return 8;
+        case "sand-globe": return 10;
+        case "sand-helix": return 11;
+        case "sand-galaxy": return 12;
+        case "sand-mobius": return 13;
+        case "sand-tornado": return 14;
+        default: return -1;
+        }
+    }
+
+    function isSandEffect(id) {
+        return sandStyleId(id) !== -1;
     }
 
     function needsStudioEnv(id) {
@@ -1167,6 +1202,9 @@ PluginComponent {
                             layer.smooth: true
                             layer.textureSize: Qt.size(transWindow.renderW, transWindow.renderH)
                             sourceComponent: {
+                                if (root.isSandEffect(transWindow.activeEffect)) {
+                                    return sandComp;
+                                }
                                 switch (transWindow.activeEffect) {
                                 case "photo-cutout":
                                     return photoCutoutComp;
@@ -1389,6 +1427,64 @@ PluginComponent {
                             property color inkColor: root.effectiveInkColor
 
                             fragmentShader: Qt.resolvedUrl("./shaders/qsb/wp_drawing.frag.qsb")
+                        }
+                    }
+
+                    Component {
+                        id: sandComp
+                        Item {
+                            id: sandContainer
+                            anchors.fill: parent
+                            readonly property int styleId: root.sandStyleId(transWindow.activeEffect)
+                            readonly property int sd: root.sandSubDiv()
+                            readonly property int layerCount: sd * sd
+                            readonly property bool isDualPass: styleId < 8
+
+                            Rectangle {
+                                anchors.fill: parent
+                                color: "#000000"
+                            }
+
+                            ShaderEffect {
+                                anchors.fill: parent
+                                property variant source1: srcPrevious
+                                property variant source2: srcTarget
+                                property real progress: transWindow.transitionProgress
+                                property real screenWidth: transWindow.renderW
+                                property real screenHeight: transWindow.renderH
+                                property real sandStyle: sandContainer.styleId
+
+                                fragmentShader: Qt.resolvedUrl("./shaders/qsb/wp_sand_base.frag.qsb")
+                            }
+
+                            Repeater {
+                                model: sandContainer.isDualPass ? (sandContainer.layerCount * 2) : sandContainer.layerCount
+
+                                ShaderEffect {
+                                    anchors.fill: parent
+                                    blending: true
+                                    readonly property int li: index % sandContainer.layerCount
+                                    readonly property bool isRoleB: sandContainer.isDualPass && index >= sandContainer.layerCount
+                                    visible: !sandContainer.isDualPass || (isRoleB ? transWindow.transitionProgress >= 0.18 : transWindow.transitionProgress <= 0.75)
+
+                                    mesh: GridMesh {
+                                        resolution: Qt.size(335, 188)
+                                    }
+
+                                    property variant source1: srcPrevious
+                                    property variant source2: srcTarget
+                                    property real progress: transWindow.transitionProgress
+                                    property real screenWidth: width
+                                    property real screenHeight: height
+                                    property real sandStyle: sandContainer.styleId
+                                    property real subDiv: sandContainer.sd
+                                    property real layerIndex: li
+                                    property real roleB: isRoleB ? 1.0 : 0.0
+
+                                    vertexShader: Qt.resolvedUrl("./shaders/qsb/wp_sand_grain.vert.qsb")
+                                    fragmentShader: Qt.resolvedUrl("./shaders/qsb/wp_sand_grain.frag.qsb")
+                                }
+                            }
                         }
                     }
                 }

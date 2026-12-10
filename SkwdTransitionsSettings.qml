@@ -35,6 +35,7 @@ PluginSettings {
 
     readonly property var effectFamilies: [
         { id: "studio", label: "Studio" },
+        { id: "sand", label: "Sand 3D" },
         { id: "break", label: "Break Up" },
         { id: "warp", label: "Warp" },
         { id: "wipe", label: "Wipe" },
@@ -50,6 +51,16 @@ PluginSettings {
         { label: "Crop Relay", value: "crop-relay", family: "studio", studio: true, colorStandard: false },
         { label: "Sunlit Arcade 3D", value: "sunlit-arcade", family: "studio", studio: true, colorStandard: false },
         { label: "Framed Paper Heart", value: "paper-heart", family: "studio", studio: true, colorStandard: false },
+
+        { label: "Sand Bloom", value: "sand-bloom", family: "sand", studio: false, colorStandard: false },
+        { label: "Sand Maelstrom", value: "sand-maelstrom", family: "sand", studio: false, colorStandard: false },
+        { label: "Sand Murmuration", value: "sand-murmuration", family: "sand", studio: false, colorStandard: false },
+        { label: "Sand Donut", value: "sand-donut", family: "sand", studio: false, colorStandard: false },
+        { label: "Sand Globe", value: "sand-globe", family: "sand", studio: false, colorStandard: false },
+        { label: "Sand Helix", value: "sand-helix", family: "sand", studio: false, colorStandard: false },
+        { label: "Sand Galaxy", value: "sand-galaxy", family: "sand", studio: false, colorStandard: false },
+        { label: "Sand Mobius", value: "sand-mobius", family: "sand", studio: false, colorStandard: false },
+        { label: "Sand Tornado", value: "sand-tornado", family: "sand", studio: false, colorStandard: false },
 
         { label: "Voronoi Shatter", value: "voronoi-shatter", family: "break", studio: false, colorStandard: false },
         { label: "Ink Splash", value: "ink-splash", family: "break", studio: false, colorStandard: true },
@@ -226,6 +237,13 @@ PluginSettings {
     function hasColorStandard() {
         for (let i = 0; i < effectCatalog.length; i++) {
             if (effectCatalog[i].colorStandard && hasEffect(effectCatalog[i].value)) return true;
+        }
+        return false;
+    }
+
+    function hasAnySandSelected() {
+        for (let i = 0; i < effectCatalog.length; i++) {
+            if (effectCatalog[i].family === "sand" && hasEffect(effectCatalog[i].value)) return true;
         }
         return false;
     }
@@ -1096,6 +1114,25 @@ PluginSettings {
             label: "Tint / Backdrop Color"
             description: "Used for Fade Color, Circle Crop backdrop, Puzzle Flip divider, and Ink accent."
             defaultValue: "#000000"
+        }
+    }
+
+    CollapsibleSection {
+        visible: root.hasAnySandSelected()
+        title: "Sand 3D"
+        subtitle: "Particle grain density for all 9 Sand 3D transitions"
+        iconName: "grain"
+
+        SelectionSetting {
+            settingKey: "sandDensity"
+            label: "Particle Density"
+            description: "Higher density renders finer sand grains using more GPU particle layers."
+            defaultValue: "medium"
+            options: [
+                { label: "Low (28k)", value: "low" },
+                { label: "Medium (63k)", value: "medium" },
+                { label: "High (112k)", value: "high" }
+            ]
         }
     }
 
