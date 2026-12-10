@@ -412,8 +412,8 @@ PluginComponent {
                 anchors.right: true
 
                 color: "transparent"
-                visible: (isPreparing || isTransitioning) && !surfaceBounce
-                updatesEnabled: isPreparing || isTransitioning
+                visible: root.enabled && !surfaceBounce
+                updatesEnabled: isPreparing || isTransitioning || clearingFrame
 
                 Region {
                     id: emptyRegion
@@ -437,6 +437,8 @@ PluginComponent {
                 property bool isPreparing: false
                 property bool waitingForImages: false
                 property bool waitingForFirstEffectFrame: false
+                property bool clearingFrame: false
+                property bool pendingClearFrame: false
                 property int _effectReadyFrames: 0
                 property int requestId: 0
                 property int activeCheckRequestId: 0
@@ -475,11 +477,21 @@ PluginComponent {
                 onScreenOccludedByFullscreenChanged: {
                     if (screenOccludedByFullscreen) {
                         wedgeWatchdog.stop();
+                        if (clearingFrame) {
+                            pendingClearFrame = true;
+                            clearingFrame = false;
+                            clearFrameSafetyTimer.stop();
+                        }
                         if (isPreparing || isTransitioning) {
                             cancelTransition(true);
                         }
                     } else {
                         _wedgeBounced = false;
+                        if (pendingClearFrame && !isPreparing && !isTransitioning) {
+                            pendingClearFrame = false;
+                            requestClearFrame();
+                        }
+                        scheduleRaiseSurface(3500);
                     }
                 }
 
@@ -487,6 +499,67 @@ PluginComponent {
                     if (currentScreenWallpaper && !root.isVideoPath(currentScreenWallpaper)) {
                         lastWallpaper = currentScreenWallpaper;
                     }
+                    requestClearFrame();
+                    scheduleRaiseSurface(2500);
+                }
+
+                Timer {
+                    id: clearFrameSafetyTimer
+                    interval: 500
+                    repeat: false
+                    onTriggered: transWindow.clearingFrame = false
+                }
+
+                function requestClearFrame() {
+                    if (!root.enabled) {
+                        pendingClearFrame = false;
+                        clearingFrame = false;
+                        clearFrameSafetyTimer.stop();
+                        return;
+                    }
+                    if (screenOccludedByFullscreen) {
+                        pendingClearFrame = true;
+                        clearingFrame = false;
+                        clearFrameSafetyTimer.stop();
+                        return;
+                    }
+                    pendingClearFrame = false;
+                    clearingFrame = true;
+                    clearFrameSafetyTimer.restart();
+                    contentRoot.backingWindow?.update();
+                }
+
+                Timer {
+                    id: raiseDelayTimer
+                    repeat: false
+                    onTriggered: transWindow.raiseSurface()
+                }
+
+                Timer {
+                    id: surfaceBounceRestoreTimer
+                    interval: 50
+                    repeat: false
+                    onTriggered: {
+                        transWindow.surfaceBounce = false;
+                        transWindow.requestClearFrame();
+                    }
+                }
+
+                function scheduleRaiseSurface(delayMs) {
+                    if (!root.enabled || root.renderLayer !== "background") return;
+                    raiseDelayTimer.interval = delayMs;
+                    raiseDelayTimer.restart();
+                }
+
+                function raiseSurface() {
+                    if (!root.enabled || root.renderLayer !== "background" || screenOccludedByFullscreen || IdleService.isShellLocked) {
+                        return;
+                    }
+                    if (isPreparing || isTransitioning || clearingFrame) {
+                        return;
+                    }
+                    surfaceBounce = true;
+                    surfaceBounceRestoreTimer.restart();
                 }
 
                 Timer {
@@ -504,6 +577,7 @@ PluginComponent {
                 }
 
                 function cancelTransition(commitTarget) {
+                    const wasActive = isPreparing || isTransitioning;
                     springAnim.running = false;
                     imageLoadTimeoutTimer.stop();
                     firstFrameSafetyTimer.stop();
@@ -520,6 +594,10 @@ PluginComponent {
                         lastWallpaper = targetWallpaper;
                     }
                     invalidate();
+                    if (wasActive) {
+                        requestClearFrame();
+                        scheduleRaiseSurface(3500);
+                    }
                 }
 
                 function scheduleEffectSources() {
@@ -622,6 +700,14 @@ PluginComponent {
                     animTimeoutTimer.stop();
                     waitingForImages = false;
                     waitingForFirstEffectFrame = false;
+                    clearingFrame = false;
+                    pendingClearFrame = false;
+                    clearFrameSafetyTimer.stop();
+                    raiseDelayTimer.stop();
+                    surfaceBounceRestoreTimer.stop();
+                    if (surfaceBounce) {
+                        surfaceBounce = false;
+                    }
                     isPreparing = true;
                     isTransitioning = false;
                     transitionProgress = 0.0;
@@ -684,6 +770,15 @@ PluginComponent {
                         const wp = transWindow.currentScreenWallpaper || transWindow.lastWallpaper;
                         if (!wp || wp.startsWith("#") || root.isVideoPath(wp)) return;
                         transWindow.triggerTransition(wp, wp, true);
+                    }
+                }
+
+                Connections {
+                    target: IdleService
+                    function onIsShellLockedChanged() {
+                        if (!IdleService.isShellLocked) {
+                            transWindow.scheduleRaiseSurface(3500);
+                        }
                     }
                 }
 
@@ -844,6 +939,8 @@ PluginComponent {
                                 transWindow.drawingTexPath = "";
                                 transWindow.timingTexPath = "";
                                 transWindow.invalidate();
+                                transWindow.requestClearFrame();
+                                transWindow.scheduleRaiseSurface(3500);
                             }
                         } else {
                             // Critically damped spring from skwd-wall: omega = 6.64 / sec
@@ -874,6 +971,8 @@ PluginComponent {
                                 transWindow.drawingTexPath = "";
                                 transWindow.timingTexPath = "";
                                 transWindow.invalidate();
+                                transWindow.requestClearFrame();
+                                transWindow.scheduleRaiseSurface(3500);
                             }
                         }
                     }
@@ -898,6 +997,11 @@ PluginComponent {
                         function onFrameSwapped() {
                             transWindow._wedgeBounced = false;
                             wedgeWatchdog.stop();
+                            if (transWindow.clearingFrame && !transWindow.isPreparing && !transWindow.isTransitioning) {
+                                transWindow.clearingFrame = false;
+                                transWindow.pendingClearFrame = false;
+                                clearFrameSafetyTimer.stop();
+                            }
                             if (transWindow.waitingForFirstEffectFrame) {
                                 if (transWindow._effectReadyFrames === 2) {
                                     transWindow.scheduleEffectSources();
@@ -1042,6 +1146,7 @@ PluginComponent {
                     Item {
                         id: visualStage
                         anchors.fill: parent
+                        visible: transWindow.isPreparing || transWindow.isTransitioning
 
                         Image {
                             id: coverImage
