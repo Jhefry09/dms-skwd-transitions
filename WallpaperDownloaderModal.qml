@@ -1219,10 +1219,11 @@ DFloatingWindow {
         if (!visible) {
             detailItem = null;
             resetDetailExtras();
-            if (searchProc.running) {
-                _searchSeq += 1;
+            _searchSeq += 1;
+            if (searchProc.running)
                 searchProc.running = false;
-            }
+            loading = false;
+            appending = false;
             if (downloadBusy)
                 cancelDownload();
         }

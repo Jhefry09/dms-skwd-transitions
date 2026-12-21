@@ -1212,6 +1212,15 @@ def _resolve_we_video_stem(
             return True
         return False
 
+    def _is_owned_disambiguated(stem: str) -> bool:
+        if stem == disambiguated:
+            return True
+        prefix = f"{disambiguated}-"
+        if stem.startswith(prefix):
+            suffix = stem[len(prefix):]
+            return suffix.isascii() and suffix.isdigit() and int(suffix) >= 2
+        return False
+
     def _pick_disambiguated() -> str:
         if not _stem_has_foreign_file(disambiguated):
             return disambiguated
@@ -1222,8 +1231,8 @@ def _resolve_we_video_stem(
                 return cand
             counter += 1
 
-    if owned_stem == disambiguated and not _stem_has_foreign_file(disambiguated):
-        return disambiguated
+    if owned_stem and _is_owned_disambiguated(owned_stem) and not _stem_has_foreign_file(owned_stem):
+        return owned_stem
     if _extract_we_bridge_id_from_stem(base) is not None:
         return _pick_disambiguated()
     if not _stem_has_foreign_file(base):
@@ -2966,9 +2975,8 @@ def load_we_properties(data_dir: Path | None = None) -> dict[str, dict[str, Any]
 
 
 @contextmanager
-def _locked_json_file(target_path: Path):
-    target_path.parent.mkdir(parents=True, exist_ok=True)
-    lock_path = target_path.with_name(f"{target_path.name}.lock")
+def _locked_file(lock_path: Path):
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
@@ -2978,6 +2986,16 @@ def _locked_json_file(target_path: Path):
             fcntl.flock(fd, fcntl.LOCK_UN)
     finally:
         os.close(fd)
+
+
+@contextmanager
+def _locked_json_file(target_path: Path):
+    with _locked_file(target_path.with_name(f"{target_path.name}.lock")):
+        yield
+
+
+def we_control_lock_path(data_dir: Path | None = None) -> Path:
+    return plugin_data_dir(data_dir) / "skwd-paper.control.lock"
 
 
 def save_we_properties(
@@ -3474,6 +3492,24 @@ def extract_we_dependency(doc: dict[str, Any]) -> str | None:
     return validate_workshop_id(dep_id)
 
 
+def _find_we_dep_dir(dep_id: str, roots: list[Path]) -> Path | None:
+    for root in roots:
+        if not root.is_dir():
+            continue
+        root_real = os.path.realpath(str(root))
+        candidate = root / dep_id
+        if not (candidate / "project.json").is_file():
+            continue
+        cand_real = os.path.realpath(str(candidate))
+        try:
+            common = os.path.commonpath([root_real, cand_real])
+        except ValueError:
+            continue
+        if common == root_real:
+            return Path(cand_real)
+    return None
+
+
 def resolve_we_project(item_dir: Path, extra_roots: list[Path]) -> tuple[Path, dict[str, Any]]:
     source = item_dir.resolve()
     visited: set[str] = set()
@@ -3491,22 +3527,7 @@ def resolve_we_project(item_dir: Path, extra_roots: list[Path]) -> tuple[Path, d
         dep_id = extract_we_dependency(doc)
         if dep_id is None:
             return source, doc
-        next_dir: Path | None = None
-        for root in roots:
-            if not root.is_dir():
-                continue
-            root_real = os.path.realpath(str(root))
-            candidate = root / dep_id
-            if not (candidate / "project.json").is_file():
-                continue
-            cand_real = os.path.realpath(str(candidate))
-            try:
-                common = os.path.commonpath([root_real, cand_real])
-            except ValueError:
-                continue
-            if common == root_real:
-                next_dir = Path(cand_real)
-                break
+        next_dir = _find_we_dep_dir(dep_id, roots)
         if next_dir is None:
             raise DownloaderError(
                 f"Wallpaper Engine preset requires Workshop item {dep_id}; download it first."
@@ -4885,20 +4906,29 @@ def _next_missing_we_item(
     *,
     data_dir: Path | None = None,
 ) -> str | None:
-    current = validate_workshop_id(start_id)
+    clean_start = validate_workshop_id(start_id)
+    start_dir = find_local_workshop_dir(clean_start, workshop_dir, data_dir=data_dir)
+    if start_dir is None:
+        return clean_start
+    source = start_dir.resolve()
+    roots: list[Path] = []
+    if source.parent.is_dir():
+        roots.append(source.parent)
+    roots.extend(candidate_workshop_dirs(workshop_dir, data_dir=data_dir))
     visited: set[str] = set()
     for _ in range(MAX_PRESET_DEPTH):
-        if current in visited:
+        key = os.path.realpath(str(source))
+        if key in visited:
             raise DownloaderError("Wallpaper Engine preset dependency cycle detected")
-        visited.add(current)
-        local_dir = find_local_workshop_dir(current, workshop_dir, data_dir=data_dir)
-        if local_dir is None:
-            return current
-        doc = read_we_project(local_dir)
+        visited.add(key)
+        doc = read_we_project(source)
         dep_id = extract_we_dependency(doc)
         if dep_id is None:
             return None
-        current = dep_id
+        next_dir = _find_we_dep_dir(dep_id, roots)
+        if next_dir is None:
+            return dep_id
+        source = next_dir
     raise DownloaderError("Wallpaper Engine preset dependency chain is too deep")
 
 
@@ -5031,7 +5061,7 @@ def handle_steam_download(
                 f"SteamCMD did not download Workshop item {to_fetch}. Verify that your Steam "
                 "account owns Wallpaper Engine and is logged in to SteamCMD."
             )
-        next_missing = _next_missing_we_item(to_fetch, workshop_dir, data_dir=data_dir)
+        next_missing = _next_missing_we_item(workshop_id, workshop_dir, data_dir=data_dir)
         if next_missing is None:
             break
         to_fetch = next_missing
@@ -5447,8 +5477,11 @@ def _build_preserved_paper_assignments(
         src = item.get("source")
         if not isinstance(src, dict):
             continue
+        raw_outputs = item.get("outputs")
+        if not isinstance(raw_outputs, list):
+            continue
         kept_outputs: list[str] = []
-        for out in item.get("outputs") or []:
+        for out in raw_outputs:
             try:
                 clean_out = validate_output_name(str(out), allow_empty=False)
             except DownloaderError:
@@ -5481,48 +5514,49 @@ def _stop_outputs_for_workshop_id(
     paper_bin = find_skwd_paper_bin(data_dir=data_dir, which=which)
     if not paper_bin:
         return []
-    try:
-        status_proc = run_cmd(
-            [paper_bin, "status"],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=5,
-            check=False,
-        )
-        if status_proc.returncode != 0:
+    with _locked_file(we_control_lock_path(data_dir)):
+        try:
+            status_proc = run_cmd(
+                [paper_bin, "status"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            if status_proc.returncode != 0:
+                return []
+            payload = json.loads((status_proc.stdout or "").strip() or "{}")
+        except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
             return []
-        payload = json.loads((status_proc.stdout or "").strip() or "{}")
-    except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
-        return []
-    assignments = (payload.get("result") or {}).get("assignments") or []
-    stopped: list[str] = []
-    suffix = f"/{workshop_id}"
-    for item in assignments:
-        if not isinstance(item, dict):
-            continue
-        src = item.get("source")
-        src_path = str((src or {}).get("path") or "").rstrip("/") if isinstance(src, dict) else ""
-        if not src_path.endswith(suffix):
-            continue
-        for out in item.get("outputs") or []:
-            try:
-                clean_out = validate_output_name(str(out), allow_empty=False)
-            except DownloaderError:
+        assignments = (payload.get("result") or {}).get("assignments") or []
+        stopped: list[str] = []
+        suffix = f"/{workshop_id}"
+        for item in assignments:
+            if not isinstance(item, dict):
                 continue
-            try:
-                run_cmd(
-                    [paper_bin, "stop", clean_out],
-                    stdin=subprocess.DEVNULL,
-                    capture_output=True,
-                    text=True,
-                    timeout=10,
-                    check=False,
-                )
-                stopped.append(clean_out)
-            except (OSError, subprocess.SubprocessError):
+            src = item.get("source")
+            src_path = str((src or {}).get("path") or "").rstrip("/") if isinstance(src, dict) else ""
+            if not src_path.endswith(suffix):
                 continue
-    return stopped
+            for out in item.get("outputs") or []:
+                try:
+                    clean_out = validate_output_name(str(out), allow_empty=False)
+                except DownloaderError:
+                    continue
+                try:
+                    run_cmd(
+                        [paper_bin, "stop", clean_out],
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                        check=False,
+                    )
+                    stopped.append(clean_out)
+                except (OSError, subprocess.SubprocessError):
+                    continue
+        return stopped
 
 
 def handle_steam_delete(
@@ -5656,14 +5690,17 @@ def handle_we_control(
         if not paper_bin:
             return {"type": "done", "stopped": False, "reason": "skwd_paper_missing"}
         argv = [paper_bin, "stop", output] if output else [paper_bin, "stop"]
-        proc = run_cmd(
-            argv,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=False,
-        )
+        with _locked_file(we_control_lock_path(data_dir)):
+            if not _is_unix_socket(sock):
+                return {"type": "done", "stopped": False, "reason": "not_running"}
+            proc = run_cmd(
+                argv,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
         return {
             "type": "done",
             "stopped": proc.returncode == 0,
@@ -5677,11 +5714,12 @@ def handle_we_control(
             raise DownloaderError("Surface namespace is required")
         blur = _validate_surface_pct(request.get("blur", 0), "blur")
         dim = _validate_surface_pct(request.get("dim", 0), "dim")
-        rpc_res = _send_skwd_paper_rpc(
-            sock,
-            "paper.surface.set",
-            {"namespace": surface_namespace, "blur": blur, "dim": dim},
-        )
+        with _locked_file(we_control_lock_path(data_dir)):
+            rpc_res = _send_skwd_paper_rpc(
+                sock,
+                "paper.surface.set",
+                {"namespace": surface_namespace, "blur": blur, "dim": dim},
+            )
         return {
             "type": "done",
             "updated": bool(rpc_res.get("ok")),
@@ -5794,55 +5832,56 @@ def handle_we_control(
                 check=False,
             )
 
-        proc = _invoke_apply()
-        if (
-            proc.returncode != 0
-            and policy
-            and "changing renderer policy requires replace_all"
-            in (proc.stderr or proc.stdout or "").lower()
-            and _is_unix_socket(sock)
-        ):
-            preserved = _build_preserved_paper_assignments(
-                paper_bin, output, run_cmd=run_cmd
-            )
-            if preserved is not None:
-                proc = _invoke_apply(extra_assignments=preserved, replace_all=True)
-            else:
-                try:
-                    run_cmd(
-                        [paper_bin, "stop", output],
-                        stdin=subprocess.DEVNULL,
-                        capture_output=True,
-                        text=True,
-                        timeout=10,
-                        check=False,
-                    )
-                except (OSError, subprocess.SubprocessError):
-                    pass
-                proc = _invoke_apply(replace_all=False)
+        with _locked_file(we_control_lock_path(data_dir)):
+            proc = _invoke_apply()
+            if (
+                proc.returncode != 0
+                and policy
+                and "changing renderer policy requires replace_all"
+                in (proc.stderr or proc.stdout or "").lower()
+                and _is_unix_socket(sock)
+            ):
+                preserved = _build_preserved_paper_assignments(
+                    paper_bin, output, run_cmd=run_cmd
+                )
+                if preserved is not None:
+                    proc = _invoke_apply(extra_assignments=preserved, replace_all=True)
+                else:
+                    try:
+                        run_cmd(
+                            [paper_bin, "stop", output],
+                            stdin=subprocess.DEVNULL,
+                            capture_output=True,
+                            text=True,
+                            timeout=10,
+                            check=False,
+                        )
+                    except (OSError, subprocess.SubprocessError):
+                        pass
+                    proc = _invoke_apply(replace_all=False)
 
-        if proc.returncode != 0:
-            if _is_unix_socket(sock):
-                try:
-                    run_cmd(
-                        [paper_bin, "stop", output],
-                        stdin=subprocess.DEVNULL,
-                        capture_output=True,
-                        text=True,
-                        timeout=10,
-                        check=False,
-                    )
-                except (OSError, subprocess.SubprocessError):
-                    pass
-            err_detail = (proc.stderr or proc.stdout or "").strip()[:300]
-            return {
-                "type": "error",
-                "code": "skwd_paper_apply_failed",
-                "command": "apply",
-                "output": output,
-                "workshop_id": workshop_id,
-                "message": f"skwd-paper failed ({proc.returncode}): {err_detail or 'unknown error'}",
-            }
+            if proc.returncode != 0:
+                if _is_unix_socket(sock):
+                    try:
+                        run_cmd(
+                            [paper_bin, "stop", output],
+                            stdin=subprocess.DEVNULL,
+                            capture_output=True,
+                            text=True,
+                            timeout=10,
+                            check=False,
+                        )
+                    except (OSError, subprocess.SubprocessError):
+                        pass
+                err_detail = (proc.stderr or proc.stdout or "").strip()[:300]
+                return {
+                    "type": "error",
+                    "code": "skwd_paper_apply_failed",
+                    "command": "apply",
+                    "output": output,
+                    "workshop_id": workshop_id,
+                    "message": f"skwd-paper failed ({proc.returncode}): {err_detail or 'unknown error'}",
+                }
         return {
             "type": "done",
             "applied": True,

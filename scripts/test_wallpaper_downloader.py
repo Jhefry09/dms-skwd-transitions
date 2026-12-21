@@ -3945,9 +3945,11 @@ class CodeRabbitAuditFixesTests(unittest.TestCase):
             self.assertEqual(foreign_base.read_bytes(), foreign_base_bytes)
             self.assertEqual(foreign_disambig.read_bytes(), foreign_disambig_bytes)
 
-            # Re-preparing remains idempotent on the chosen stem.
+            # Re-preparing remains idempotent on the chosen stem even after Ocean (123456).mp4 disappears.
+            foreign_disambig.unlink()
             done_2 = wd.prepare_we_item(item_dir, "123456", dest_dir, extra_roots=[ws_dir], data_dir=data_dir)
             self.assertEqual(Path(done_2["path"]).name, "Ocean (123456)-2.mp4")
+            self.assertTrue(Path(done_2["path"]).exists())
 
             # Owned disambiguated file is reused when owned by the same workshop ID.
             owned_dir = ws_dir / "654321"
@@ -4215,6 +4217,143 @@ class CodeRabbitAuditFixesTests(unittest.TestCase):
             props = wd.load_we_properties(data_dir)
             self.assertEqual(set(idx.keys()), set(wids))
             self.assertEqual(set(props.keys()), set(wids))
+
+    def test_next_missing_we_item_matches_resolve_we_project_root_precedence(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "data"
+            configured_ws = root / "configured_ws"
+            managed_ws = wd.steamcmd_download_root(data_dir) / "steamapps" / "workshop" / "content" / "431960"
+            dest_dir = root / "dest"
+            configured_ws.mkdir(parents=True)
+            managed_ws.mkdir(parents=True)
+            dest_dir.mkdir(parents=True)
+
+            # Managed dir holds complete A -> B; configured dir holds incomplete B -> C (missing).
+            managed_a = managed_ws / "100100"
+            managed_a.mkdir()
+            (managed_a / "project.json").write_text(
+                json.dumps({"title": "Preset A", "type": "video", "dependency": "100200"}),
+                encoding="utf-8",
+            )
+            managed_b = managed_ws / "100200"
+            managed_b.mkdir()
+            (managed_b / "project.json").write_text(
+                json.dumps({"title": "Base B", "type": "video", "file": "b.mp4"}),
+                encoding="utf-8",
+            )
+            (managed_b / "b.mp4").write_bytes(_FAKE_MP4_BYTES + b"MANAGED_B")
+
+            configured_b = configured_ws / "100200"
+            configured_b.mkdir()
+            (configured_b / "project.json").write_text(
+                json.dumps({"title": "Broken B", "type": "video", "dependency": "100300"}),
+                encoding="utf-8",
+            )
+
+            self.assertIsNone(
+                wd._next_missing_we_item("100100", str(configured_ws), data_dir=data_dir)
+            )
+            res = wd.handle_steam_download(
+                {
+                    "id": "100100",
+                    "dest_dir": str(dest_dir),
+                    "workshop_dir": str(configured_ws),
+                    "mode": "auto",
+                    "force": False,
+                },
+                emit=lambda _e: None,
+                data_dir=data_dir,
+                which=lambda _n: None,
+                steam_running=True,
+            )
+            self.assertEqual(res["type"], "done")
+            self.assertEqual(Path(res["path"]).read_bytes(), _FAKE_MP4_BYTES + b"MANAGED_B")
+
+    def test_we_control_serializes_status_retry_and_stop_across_processes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "data"
+            ws_dir = root / "workshop"
+            scene_dir = ws_dir / "424242"
+            scene_dir.mkdir(parents=True)
+            (scene_dir / "project.json").write_text(
+                json.dumps({"title": "Lock Scene", "type": "scene", "file": "scene.json"}),
+                encoding="utf-8",
+            )
+            (scene_dir / "scene.json").write_text("{}", encoding="utf-8")
+            assets_dir = root / "assets"
+            assets_dir.mkdir()
+            event_log = root / "events.log"
+            active_sock = root / "paper.sock"
+            sock_server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                sock_server.bind(str(active_sock))
+                worker_apply = (
+                    "import json, sys, time; from pathlib import Path; "
+                    f"sys.path.insert(0, {str(SCRIPTS_DIR)!r}); "
+                    "import wallpaper_downloader as wd; "
+                    "data_dir, ws_dir, sock, assets, log_path = sys.argv[1:6]\n"
+                    "attempts = 0\n"
+                    "class P:\n"
+                    "  def __init__(self, rc, out='', err=''): self.returncode, self.stdout, self.stderr = rc, out, err\n"
+                    "def log(tag):\n"
+                    "  with open(log_path, 'a', encoding='utf-8') as f: f.write(tag + '\\n')\n"
+                    "def run_cmd(argv, **_kw):\n"
+                    "  global attempts\n"
+                    "  if argv[1] == 'apply':\n"
+                    "    attempts += 1\n"
+                    "    if attempts == 1:\n"
+                    "      log('apply_start')\n"
+                    "      return P(1, err='changing renderer policy requires replace_all')\n"
+                    "    log('apply_retry')\n"
+                    "    return P(0)\n"
+                    "  if argv[1] == 'status':\n"
+                    "    log('status')\n"
+                    "    time.sleep(0.15)\n"
+                    "    return P(0, out=json.dumps({'result': {'assignments': []}}))\n"
+                    "  return P(0)\n"
+                    "res = wd.handle_we_control("
+                    "{'command': 'apply', 'output': 'DP-1', 'workshop_id': '424242', 'workshop_dir': ws_dir}, "
+                    "data_dir=Path(data_dir), which=lambda n: '/usr/bin/skwd-paper-v2' if n == 'skwd-paper-v2' else None, "
+                    "run_cmd=run_cmd, socket_path=sock, assets_dir=assets)\n"
+                    "assert res['applied'] is True, res"
+                )
+                worker_stop = (
+                    "import sys, time; from pathlib import Path; "
+                    f"sys.path.insert(0, {str(SCRIPTS_DIR)!r}); "
+                    "import wallpaper_downloader as wd; "
+                    "data_dir, sock, log_path = sys.argv[1:4]\n"
+                    "class P:\n"
+                    "  def __init__(self, rc): self.returncode, self.stdout, self.stderr = rc, '', ''\n"
+                    "def run_cmd(argv, **_kw):\n"
+                    "  with open(log_path, 'a', encoding='utf-8') as f: f.write('stop\\n')\n"
+                    "  return P(0)\n"
+                    "time.sleep(0.05)\n"
+                    "res = wd.handle_we_control("
+                    "{'command': 'stop', 'output': 'DP-2'}, "
+                    "data_dir=Path(data_dir), which=lambda n: '/usr/bin/skwd-paper-v2' if n == 'skwd-paper-v2' else None, "
+                    "run_cmd=run_cmd, socket_path=sock)\n"
+                    "assert res['stopped'] is True, res"
+                )
+                p_apply = subprocess.Popen(
+                    [sys.executable, "-c", worker_apply, str(data_dir), str(ws_dir), str(active_sock), str(assets_dir), str(event_log)]
+                )
+                p_stop = subprocess.Popen(
+                    [sys.executable, "-c", worker_stop, str(data_dir), str(active_sock), str(event_log)]
+                )
+                self.assertEqual(p_apply.wait(timeout=15), 0)
+                self.assertEqual(p_stop.wait(timeout=15), 0)
+                events = event_log.read_text(encoding="utf-8").splitlines()
+                self.assertIn(
+                    events,
+                    (
+                        ["apply_start", "status", "apply_retry", "stop"],
+                        ["stop", "apply_start", "status", "apply_retry"],
+                    ),
+                )
+            finally:
+                sock_server.close()
 
 
 if __name__ == "__main__":
