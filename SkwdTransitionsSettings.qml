@@ -894,7 +894,7 @@ PluginSettings {
             stdout: SplitParser {
                 splitMarker: "\n"
                 onRead: line => {
-                    if (root._videoOptBatchCancelled)
+                    if (root._weInstallCancelled)
                         return;
                     const trimmed = String(line || "").trim();
                     if (!trimmed) return;

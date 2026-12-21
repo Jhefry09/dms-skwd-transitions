@@ -516,10 +516,11 @@ DFloatingWindow {
             return { order: pbxOrder, video_type: pbxVideoType, category: pbxCategory, safesearch: true };
         }
         if (sourceId === "steam") {
+            const parsedSort = parseInt(String(steamSort), 10);
             return {
                 view: steamView,
                 we_type: steamType,
-                query_type: Number(steamSort) || 3,
+                query_type: Number.isFinite(parsedSort) ? parsedSort : 3,
                 trend_days: Number(steamTrendDays) || 7,
                 resolution: steamResolution,
                 category: steamCategory,
@@ -732,6 +733,9 @@ DFloatingWindow {
     function runSearch(append) {
         const spec = activeSourceSpec;
         if (!sourceHasKey(spec)) {
+            _searchSeq += 1;
+            if (searchProc.running)
+                searchProc.running = false;
             loading = false;
             appending = false;
             errorMessage = "";
@@ -1215,8 +1219,10 @@ DFloatingWindow {
         if (!visible) {
             detailItem = null;
             resetDetailExtras();
-            if (searchProc.running)
+            if (searchProc.running) {
+                _searchSeq += 1;
                 searchProc.running = false;
+            }
             if (downloadBusy)
                 cancelDownload();
         }

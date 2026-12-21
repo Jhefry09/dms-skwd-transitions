@@ -1851,15 +1851,50 @@ class WallpaperEngineSecurityTests(unittest.TestCase):
             try:
                 sock_server.bind(str(active_sock))
 
-                # Retry succeeds after stopping output once.
+                # Multi-monitor policy mismatch queries status, preserves DP-2 without status-only fields,
+                # and retries with replace_all=True without stopping DP-2.
                 calls_ok: list[list[str]] = []
+                manifests_ok: list[dict[str, object]] = []
                 attempts_ok = 0
 
-                def fake_run_ok(argv: list[str], **_kwargs):
+                def fake_run_ok(argv: list[str], **kwargs):
                     nonlocal attempts_ok
                     calls_ok.append(argv)
+                    if len(argv) > 1 and argv[1] == "status":
+                        return _FakeCompletedProcess(
+                            0,
+                            stdout=json.dumps(
+                                {
+                                    "result": {
+                                        "assignments": [
+                                            {
+                                                "outputs": ["HDMI-A-5"],
+                                                "source": {"kind": "we", "path": "/tmp/old"},
+                                                "mute": True,
+                                                "layer": "background",
+                                                "generation": 1,
+                                                "pid": 100,
+                                                "ready": True,
+                                            },
+                                            {
+                                                "outputs": ["DP-2"],
+                                                "source": {"kind": "static", "path": "/tmp/dp2.png"},
+                                                "fill_mode": "fill",
+                                                "mute": False,
+                                                "volume": 50,
+                                                "layer": "bottom",
+                                                "generation": 2,
+                                                "pid": 200,
+                                                "ready": True,
+                                            },
+                                        ]
+                                    }
+                                }
+                            ),
+                        )
                     if len(argv) > 1 and argv[1] == "apply":
                         attempts_ok += 1
+                        manifests_ok.append(json.loads(kwargs["input"]))
                         if attempts_ok == 1:
                             return _FakeCompletedProcess(
                                 1, stderr="changing renderer policy requires replace_all"
@@ -1884,16 +1919,87 @@ class WallpaperEngineSecurityTests(unittest.TestCase):
                     calls_ok,
                     [
                         ["/usr/bin/skwd-paper-v2", "apply", "--manifest", "-"],
+                        ["/usr/bin/skwd-paper-v2", "status"],
+                        ["/usr/bin/skwd-paper-v2", "apply", "--manifest", "-"],
+                    ],
+                )
+                self.assertEqual(manifests_ok[0]["replace_all"], False)
+                self.assertEqual(manifests_ok[1]["replace_all"], True)
+                self.assertEqual(
+                    manifests_ok[1]["assignments"],
+                    [
+                        {
+                            "outputs": ["DP-2"],
+                            "source": {"kind": "static", "path": "/tmp/dp2.png"},
+                            "fill_mode": "fill",
+                            "mute": False,
+                            "volume": 50,
+                            "layer": "bottom",
+                        },
+                        {
+                            "outputs": ["HDMI-A-5"],
+                            "source": {"kind": "we", "path": str(scene_item.resolve())},
+                            "mute": True,
+                            "layer": "background",
+                        },
+                    ],
+                )
+                for removed_key in ("generation", "pid", "ready"):
+                    self.assertNotIn(removed_key, manifests_ok[1]["assignments"][0])
+
+                # If status fails, fall back to stopping only target output and retrying with replace_all=False.
+                calls_fallback: list[list[str]] = []
+                manifests_fallback: list[dict[str, object]] = []
+                attempts_fb = 0
+
+                def fake_run_fallback(argv: list[str], **kwargs):
+                    nonlocal attempts_fb
+                    calls_fallback.append(argv)
+                    if len(argv) > 1 and argv[1] == "status":
+                        return _FakeCompletedProcess(1, stderr="status unavailable")
+                    if len(argv) > 1 and argv[1] == "apply":
+                        attempts_fb += 1
+                        manifests_fallback.append(json.loads(kwargs["input"]))
+                        if attempts_fb == 1:
+                            return _FakeCompletedProcess(
+                                1, stderr="changing renderer policy requires replace_all"
+                            )
+                    return _FakeCompletedProcess(0)
+
+                res_fb = wd.handle_we_control(
+                    {
+                        "command": "apply",
+                        "output": "HDMI-A-5",
+                        "workshop_id": "3135696887",
+                        "workshop_dir": str(ws_dir),
+                    },
+                    data_dir=data_dir,
+                    which=lambda name: "/usr/bin/skwd-paper-v2" if name == "skwd-paper-v2" else None,
+                    run_cmd=fake_run_fallback,
+                    socket_path=str(active_sock),
+                    assets_dir=assets_path,
+                )
+                self.assertTrue(res_fb["applied"])
+                self.assertEqual(
+                    calls_fallback,
+                    [
+                        ["/usr/bin/skwd-paper-v2", "apply", "--manifest", "-"],
+                        ["/usr/bin/skwd-paper-v2", "status"],
                         ["/usr/bin/skwd-paper-v2", "stop", "HDMI-A-5"],
                         ["/usr/bin/skwd-paper-v2", "apply", "--manifest", "-"],
                     ],
                 )
+                self.assertEqual(manifests_fallback[1]["replace_all"], False)
 
-                # If the retry also fails, stop output and return skwd_paper_apply_failed.
+                # If the retry also fails, stop only target output and return skwd_paper_apply_failed.
                 calls_fail: list[list[str]] = []
 
                 def fake_run_fail(argv: list[str], **_kwargs):
                     calls_fail.append(argv)
+                    if len(argv) > 1 and argv[1] == "status":
+                        return _FakeCompletedProcess(
+                            0, stdout=json.dumps({"result": {"assignments": []}})
+                        )
                     if len(argv) > 1 and argv[1] == "apply":
                         return _FakeCompletedProcess(
                             1, stderr="changing renderer policy requires replace_all"
@@ -1920,7 +2026,7 @@ class WallpaperEngineSecurityTests(unittest.TestCase):
                     calls_fail,
                     [
                         ["/usr/bin/skwd-paper-v2", "apply", "--manifest", "-"],
-                        ["/usr/bin/skwd-paper-v2", "stop", "HDMI-A-5"],
+                        ["/usr/bin/skwd-paper-v2", "status"],
                         ["/usr/bin/skwd-paper-v2", "apply", "--manifest", "-"],
                         ["/usr/bin/skwd-paper-v2", "stop", "HDMI-A-5"],
                     ],
@@ -3295,6 +3401,7 @@ class VideoOptimizationTests(unittest.TestCase):
 
     def test_video_opt_status_and_batch_containment_and_collisions(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp) / "data"
             dest_dir = Path(tmp) / "dest"
             outside_dir = Path(tmp) / "outside"
             dest_dir.mkdir()
@@ -3350,6 +3457,7 @@ class VideoOptimizationTests(unittest.TestCase):
             batch = wd.handle_video_opt_batch(
                 {"dest_dir": str(dest_dir), "video_optimize": {"max_resolution": "1080p", "max_fps": "30"}},
                 emit=events.append,
+                data_dir=data_dir,
                 which=lambda n: f"/usr/bin/{n}",
                 run_cmd=fake_run,
                 popen=lambda argv, **_kw: _FakeFFmpegPopen(
@@ -3671,6 +3779,442 @@ class VideoOptimizationTests(unittest.TestCase):
             self.assertEqual(fail_res["code"], "skwd_paper_apply_failed")
             self.assertEqual(fail_res["command"], "apply")
             self.assertEqual(fail_res["workshop_id"], "888888")
+
+
+class CodeRabbitAuditFixesTests(unittest.TestCase):
+    def test_steam_download_force_propagates_exit_and_auth_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "data"
+            ws_dir = root / "workshop" / "431960"
+            dest_dir = root / "dest"
+            item_dir = ws_dir / "111111"
+            item_dir.mkdir(parents=True)
+            dest_dir.mkdir(parents=True)
+            (item_dir / "project.json").write_text(
+                json.dumps({"title": "Existing Vid", "type": "video", "file": "vid.mp4"}),
+                encoding="utf-8",
+            )
+            orig_bytes = _FAKE_MP4_BYTES + b"KEEP_ME"
+            (item_dir / "vid.mp4").write_bytes(orig_bytes)
+
+            with self.assertRaisesRegex(wd.DownloaderError, r"exit 42"):
+                wd.handle_steam_download(
+                    {
+                        "id": "111111",
+                        "dest_dir": str(dest_dir),
+                        "workshop_dir": str(ws_dir),
+                        "username": "testuser",
+                        "mode": "steamcmd",
+                        "force": True,
+                    },
+                    emit=lambda _e: None,
+                    data_dir=data_dir,
+                    which=lambda n: "/usr/bin/steamcmd" if n == "steamcmd" else None,
+                    popen=lambda *_a, **_kw: _FakePopen(lines=["ERROR! Timeout"], returncode=42),
+                )
+            self.assertEqual((item_dir / "vid.mp4").read_bytes(), orig_bytes)
+
+            auth_res = wd.handle_steam_download(
+                {
+                    "id": "111111",
+                    "dest_dir": str(dest_dir),
+                    "workshop_dir": str(ws_dir),
+                    "username": "testuser",
+                    "mode": "steamcmd",
+                    "force": True,
+                },
+                emit=lambda _e: None,
+                data_dir=data_dir,
+                which=lambda n: "/usr/bin/steamcmd" if n == "steamcmd" else None,
+                popen=lambda *_a, **_kw: _FakePopen(lines=["Cached credentials not found"], returncode=5),
+            )
+            self.assertEqual(auth_res["type"], "error")
+            self.assertEqual(auth_res["code"], "steam_auth_required")
+            self.assertEqual((item_dir / "vid.mp4").read_bytes(), orig_bytes)
+
+    def test_steam_download_resumes_missing_preset_dependencies(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "data"
+            ws_dir = root / "workshop" / "431960"
+            dest_dir = root / "dest"
+            dest_dir.mkdir(parents=True)
+
+            # Case 1: A (local) -> B (missing)
+            dir_a = ws_dir / "100001"
+            dir_a.mkdir(parents=True)
+            (dir_a / "project.json").write_text(
+                json.dumps({"title": "Preset A", "type": "video", "dependency": "100002"}),
+                encoding="utf-8",
+            )
+            fetched_1: list[str] = []
+
+            def fake_popen_1(argv: list[str], **_kw):
+                wid = argv[argv.index("+workshop_download_item") + 2]
+                fetched_1.append(wid)
+                target = ws_dir / wid
+                target.mkdir(parents=True, exist_ok=True)
+                (target / "project.json").write_text(
+                    json.dumps({"title": "Base B", "type": "video", "file": "b.mp4"}),
+                    encoding="utf-8",
+                )
+                (target / "b.mp4").write_bytes(_FAKE_MP4_BYTES)
+                return _FakePopen(lines=["Success. Downloaded item 100002"], returncode=0)
+
+            res_1 = wd.handle_steam_download(
+                {
+                    "id": "100001",
+                    "dest_dir": str(dest_dir),
+                    "workshop_dir": str(ws_dir),
+                    "username": "testuser",
+                    "mode": "steamcmd",
+                    "force": False,
+                },
+                emit=lambda _e: None,
+                data_dir=data_dir,
+                which=lambda n: "/usr/bin/steamcmd" if n == "steamcmd" else None,
+                popen=fake_popen_1,
+            )
+            self.assertEqual(fetched_1, ["100002"])
+            self.assertEqual(res_1["type"], "done")
+            self.assertTrue(Path(res_1["path"]).exists())
+
+            # Case 2: A (local) -> B (local) -> C (missing)
+            dir_b = ws_dir / "100002"
+            (dir_b / "project.json").write_text(
+                json.dumps({"title": "Preset B", "type": "video", "dependency": "100003"}),
+                encoding="utf-8",
+            )
+            fetched_2: list[str] = []
+
+            def fake_popen_2(argv: list[str], **_kw):
+                wid = argv[argv.index("+workshop_download_item") + 2]
+                fetched_2.append(wid)
+                target = ws_dir / wid
+                target.mkdir(parents=True, exist_ok=True)
+                (target / "project.json").write_text(
+                    json.dumps({"title": "Base C", "type": "video", "file": "c.mp4"}),
+                    encoding="utf-8",
+                )
+                (target / "c.mp4").write_bytes(_FAKE_MP4_BYTES)
+                return _FakePopen(lines=["Success. Downloaded item 100003"], returncode=0)
+
+            res_2 = wd.handle_steam_download(
+                {
+                    "id": "100001",
+                    "dest_dir": str(dest_dir),
+                    "workshop_dir": str(ws_dir),
+                    "username": "testuser",
+                    "mode": "steamcmd",
+                    "force": False,
+                },
+                emit=lambda _e: None,
+                data_dir=data_dir,
+                which=lambda n: "/usr/bin/steamcmd" if n == "steamcmd" else None,
+                popen=fake_popen_2,
+            )
+            self.assertEqual(fetched_2, ["100003"])
+            self.assertEqual(res_2["type"], "done")
+            self.assertTrue(Path(res_2["path"]).exists())
+
+    def test_resolve_we_video_stem_avoids_foreign_disambiguated_collision(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "data"
+            ws_dir = root / "workshop"
+            dest_dir = root / "dest"
+            item_dir = ws_dir / "123456"
+            item_dir.mkdir(parents=True)
+            dest_dir.mkdir(parents=True)
+            (item_dir / "project.json").write_text(
+                json.dumps({"title": "Ocean", "type": "video", "file": "ocean.mp4"}),
+                encoding="utf-8",
+            )
+            (item_dir / "ocean.mp4").write_bytes(_FAKE_MP4_BYTES + b"NEW_ITEM")
+
+            foreign_base = dest_dir / "Ocean.mp4"
+            foreign_base_bytes = _FAKE_MP4_BYTES + b"FOREIGN_BASE"
+            foreign_base.write_bytes(foreign_base_bytes)
+            foreign_disambig = dest_dir / "Ocean (123456).mp4"
+            foreign_disambig_bytes = _FAKE_MP4_BYTES + b"FOREIGN_DISAMBIG"
+            foreign_disambig.write_bytes(foreign_disambig_bytes)
+
+            done_1 = wd.prepare_we_item(item_dir, "123456", dest_dir, extra_roots=[ws_dir], data_dir=data_dir)
+            self.assertEqual(Path(done_1["path"]).name, "Ocean (123456)-2.mp4")
+            self.assertEqual(foreign_base.read_bytes(), foreign_base_bytes)
+            self.assertEqual(foreign_disambig.read_bytes(), foreign_disambig_bytes)
+
+            # Re-preparing remains idempotent on the chosen stem.
+            done_2 = wd.prepare_we_item(item_dir, "123456", dest_dir, extra_roots=[ws_dir], data_dir=data_dir)
+            self.assertEqual(Path(done_2["path"]).name, "Ocean (123456)-2.mp4")
+
+            # Owned disambiguated file is reused when owned by the same workshop ID.
+            owned_dir = ws_dir / "654321"
+            owned_dir.mkdir(parents=True)
+            (owned_dir / "project.json").write_text(
+                json.dumps({"title": "Ocean", "type": "video", "file": "ocean.mp4"}),
+                encoding="utf-8",
+            )
+            (owned_dir / "ocean.mp4").write_bytes(_FAKE_MP4_BYTES + b"OWNED_654321")
+            owned_file = dest_dir / "Ocean (654321).mp4"
+            os.link(owned_dir / "ocean.mp4", owned_file)
+            wd.update_we_index(
+                "654321",
+                {
+                    "we_type": "video",
+                    "title": "Ocean",
+                    "item_dir": str(owned_dir),
+                    "media_path": str(owned_file),
+                },
+                data_dir=data_dir,
+            )
+            owned_done = wd.prepare_we_item(owned_dir, "654321", dest_dir, extra_roots=[ws_dir], data_dir=data_dir)
+            self.assertEqual(Path(owned_done["path"]).name, "Ocean (654321).mp4")
+
+    def test_download_media_rejects_truncated_content_length(self) -> None:
+        png_data = b"\x89PNG\r\n\x1a\n" + b"\x00" * 56
+        with tempfile.TemporaryDirectory() as tmp:
+            # Truncated body (64 of 1024 bytes) fails and cleans .part file.
+            opener_trunc = _FakeOpener([_FakeResponse(png_data, headers={"Content-Length": "1024"})])
+            with self.assertRaisesRegex(wd.DownloaderError, r"Incomplete download"):
+                wd.download_media(
+                    {
+                        "source": "wallhaven",
+                        "id": "trunc1",
+                        "url": "https://w.wallhaven.cc/full/tr/wallhaven-trunc1.png",
+                        "media_type": "image",
+                        "dest_dir": tmp,
+                    },
+                    emit=lambda _e: None,
+                    resolve_host=_public_dns,
+                    opener=opener_trunc,
+                )
+            self.assertEqual(list(Path(tmp).iterdir()), [])
+
+            # Missing Content-Length still succeeds.
+            opener_no_len = _FakeOpener([_FakeResponse(png_data, headers={})])
+            res_no_len = wd.download_media(
+                {
+                    "source": "wallhaven",
+                    "id": "nolen1",
+                    "url": "https://w.wallhaven.cc/full/nl/wallhaven-nolen1.png",
+                    "media_type": "image",
+                    "dest_dir": tmp,
+                },
+                emit=lambda _e: None,
+                resolve_host=_public_dns,
+                opener=opener_no_len,
+            )
+            self.assertTrue(Path(res_no_len["path"]).exists())
+
+            # Matching Content-Length succeeds.
+            opener_match = _FakeOpener(
+                [_FakeResponse(png_data, headers={"Content-Length": str(len(png_data))})]
+            )
+            res_match = wd.download_media(
+                {
+                    "source": "wallhaven",
+                    "id": "match1",
+                    "url": "https://w.wallhaven.cc/full/ma/wallhaven-match1.png",
+                    "media_type": "image",
+                    "dest_dir": tmp,
+                },
+                emit=lambda _e: None,
+                resolve_host=_public_dns,
+                opener=opener_match,
+            )
+            self.assertTrue(Path(res_match["path"]).exists())
+
+    def test_prepare_we_item_invalidates_stale_optimized_and_direct_videos(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "data"
+            ws_dir = root / "workshop" / "431960"
+            dest_dir = root / "dest"
+            item_dir = ws_dir / "246810"
+            item_dir.mkdir(parents=True)
+            dest_dir.mkdir(parents=True)
+            src_video = item_dir / "scene.mp4"
+            src_video.write_bytes(_FAKE_MP4_BYTES + b"V1")
+            (item_dir / "project.json").write_text(
+                json.dumps({"title": "Update Loop", "type": "video", "file": "scene.mp4"}),
+                encoding="utf-8",
+            )
+            opt_out = dest_dir / "Update Loop.mp4"
+            ffmpeg_calls = 0
+
+            def fake_run(argv: list[str], **_kw):
+                if argv[0].endswith("ffprobe"):
+                    target = Path(argv[-1])
+                    if target == opt_out and not os.path.samefile(opt_out, src_video):
+                        return _FakeCompletedProcess(0, stdout=_ffprobe_json())
+                    return _FakeCompletedProcess(
+                        0,
+                        stdout=_ffprobe_json(
+                            width=3840, height=2160, codec_name="hevc", stream_bit_rate="100000000"
+                        ),
+                    )
+                return _FakeCompletedProcess(0 if "libx264" in argv else 1)
+
+            def fake_popen(argv: list[str], **_kw):
+                nonlocal ffmpeg_calls
+                ffmpeg_calls += 1
+                return _FakeFFmpegPopen(
+                    argv,
+                    lines=["out_time_us=5000000", "progress=end"],
+                    returncode=0,
+                    output_bytes=_FAKE_MP4_BYTES + f"OPT{ffmpeg_calls}".encode("ascii"),
+                )
+
+            opt_cfg = {"enabled": True, "max_resolution": "1080p", "max_fps": "30"}
+            # Initial optimize.
+            wd.prepare_we_item(
+                item_dir, "246810", dest_dir, extra_roots=[ws_dir], data_dir=data_dir,
+                emit=lambda _e: None, which=lambda n: f"/usr/bin/{n}",
+                run_cmd=fake_run, popen=fake_popen, video_optimize=opt_cfg,
+            )
+            self.assertEqual(ffmpeg_calls, 1)
+
+            # Unchanged source hits cache.
+            wd.prepare_we_item(
+                item_dir, "246810", dest_dir, extra_roots=[ws_dir], data_dir=data_dir,
+                emit=lambda _e: None, which=lambda n: f"/usr/bin/{n}",
+                run_cmd=fake_run, popen=fake_popen, video_optimize=opt_cfg,
+            )
+            self.assertEqual(ffmpeg_calls, 1)
+
+            # force=True re-optimizes even when source is unchanged.
+            wd.prepare_we_item(
+                item_dir, "246810", dest_dir, extra_roots=[ws_dir], data_dir=data_dir,
+                emit=lambda _e: None, which=lambda n: f"/usr/bin/{n}",
+                run_cmd=fake_run, popen=fake_popen, video_optimize=opt_cfg, force=True,
+            )
+            self.assertEqual(ffmpeg_calls, 2)
+
+            # Atomically replaced Workshop source invalidates cache even with force=False.
+            tmp_src = item_dir / "scene.mp4.new"
+            tmp_src.write_bytes(_FAKE_MP4_BYTES + b"V2_UPDATED_CONTENT")
+            os.replace(tmp_src, src_video)
+            wd.prepare_we_item(
+                item_dir, "246810", dest_dir, extra_roots=[ws_dir], data_dir=data_dir,
+                emit=lambda _e: None, which=lambda n: f"/usr/bin/{n}",
+                run_cmd=fake_run, popen=fake_popen, video_optimize=opt_cfg, force=False,
+            )
+            self.assertEqual(ffmpeg_calls, 3)
+
+            # Non-optimized branch refreshes hardlink when source inode changes.
+            direct_item = ws_dir / "135790"
+            direct_item.mkdir(parents=True)
+            direct_src = direct_item / "clip.mp4"
+            direct_src.write_bytes(_FAKE_MP4_BYTES + b"OLD_DIRECT")
+            (direct_item / "project.json").write_text(
+                json.dumps({"title": "Direct Loop", "type": "video", "file": "clip.mp4"}),
+                encoding="utf-8",
+            )
+            res_old = wd.prepare_we_item(
+                direct_item, "135790", dest_dir, extra_roots=[ws_dir], data_dir=data_dir
+            )
+            self.assertEqual(Path(res_old["path"]).read_bytes(), _FAKE_MP4_BYTES + b"OLD_DIRECT")
+            tmp_direct = direct_item / "clip.mp4.new"
+            tmp_direct.write_bytes(_FAKE_MP4_BYTES + b"NEW_DIRECT")
+            os.replace(tmp_direct, direct_src)
+            res_new = wd.prepare_we_item(
+                direct_item, "135790", dest_dir, extra_roots=[ws_dir], data_dir=data_dir
+            )
+            self.assertEqual(Path(res_new["path"]).read_bytes(), _FAKE_MP4_BYTES + b"NEW_DIRECT")
+
+    def test_video_opt_batch_updates_index_before_unlink_and_handles_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "data"
+            dest_dir = root / "dest"
+            target_dir = root / "workshop_src"
+            dest_dir.mkdir()
+            target_dir.mkdir()
+            real_webm = target_dir / "src.webm"
+            real_webm.write_bytes(_FAKE_WEBM_BYTES)
+            sym_webm = dest_dir / "SymLoop.webm"
+            os.symlink(str(real_webm), str(sym_webm))
+            wd.update_we_index(
+                "314159",
+                {
+                    "we_type": "video",
+                    "title": "SymLoop",
+                    "item_dir": str(target_dir),
+                    "media_path": str(real_webm),
+                },
+                data_dir=data_dir,
+            )
+
+            def fake_run(argv: list[str], **_kw):
+                if argv[0].endswith("ffprobe"):
+                    return _FakeCompletedProcess(
+                        0, stdout=_ffprobe_json(width=3840, height=2160, codec_name="vp9")
+                    )
+                return _FakeCompletedProcess(0 if "libx264" in argv else 1)
+
+            def fake_popen(argv: list[str], **_kw):
+                return _FakeFFmpegPopen(
+                    argv, lines=["out_time_us=5000000", "progress=end"], returncode=0
+                )
+
+            # Failure during index write preserves original .webm and removes orphan .mp4.
+            with mock.patch.object(wd, "_atomic_write_json", side_effect=OSError("disk full")):
+                fail_res = wd.handle_video_opt_batch(
+                    {"dest_dir": str(dest_dir), "video_optimize": {"enabled": True}},
+                    emit=lambda _e: None,
+                    data_dir=data_dir,
+                    which=lambda n: f"/usr/bin/{n}",
+                    run_cmd=fake_run,
+                    popen=fake_popen,
+                )
+            self.assertEqual(fail_res["failed"], 1)
+            self.assertEqual(fail_res["optimized"], 0)
+            self.assertTrue(sym_webm.is_symlink())
+            self.assertFalse((dest_dir / "SymLoop.mp4").exists())
+            self.assertTrue(any("disk full" in w for w in fail_res["warnings"]))
+            self.assertEqual(wd.load_we_index(data_dir)["314159"]["media_path"], str(real_webm))
+
+            # On success, symlink realpath matches index before unlink and updates index to .mp4.
+            ok_res = wd.handle_video_opt_batch(
+                {"dest_dir": str(dest_dir), "video_optimize": {"enabled": True}},
+                emit=lambda _e: None,
+                data_dir=data_dir,
+                which=lambda n: f"/usr/bin/{n}",
+                run_cmd=fake_run,
+                popen=fake_popen,
+            )
+            self.assertEqual(ok_res["optimized"], 1)
+            self.assertEqual(ok_res["failed"], 0)
+            self.assertFalse(sym_webm.exists() or sym_webm.is_symlink())
+            self.assertTrue((dest_dir / "SymLoop.mp4").exists())
+            self.assertEqual(
+                wd.load_we_index(data_dir)["314159"]["media_path"], str(dest_dir / "SymLoop.mp4")
+            )
+
+    def test_concurrent_json_updates_do_not_lose_entries(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp) / "data"
+            worker_code = (
+                "import sys; from pathlib import Path; "
+                f"sys.path.insert(0, {str(SCRIPTS_DIR)!r}); "
+                "import wallpaper_downloader as wd; "
+                "data_dir = Path(sys.argv[1]); wid = sys.argv[2]; "
+                "wd.update_we_index(wid, {'we_type': 'video', 'title': wid}, data_dir=data_dir); "
+                "wd.save_we_properties(wid, {'scheme': wid}, data_dir=data_dir)"
+            )
+            wids = [str(900000 + i) for i in range(16)]
+            procs = [
+                subprocess.Popen([sys.executable, "-c", worker_code, str(data_dir), wid])
+                for wid in wids
+            ]
+            for proc in procs:
+                self.assertEqual(proc.wait(timeout=15), 0)
+            idx = wd.load_we_index(data_dir)
+            props = wd.load_we_properties(data_dir)
+            self.assertEqual(set(idx.keys()), set(wids))
+            self.assertEqual(set(props.keys()), set(wids))
 
 
 if __name__ == "__main__":

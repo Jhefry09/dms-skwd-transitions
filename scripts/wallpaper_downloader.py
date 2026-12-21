@@ -7,6 +7,8 @@ and emits newline-delimited JSON events to stdout.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+import fcntl
 import gzip
 import ipaddress
 import json
@@ -1210,13 +1212,23 @@ def _resolve_we_video_stem(
             return True
         return False
 
+    def _pick_disambiguated() -> str:
+        if not _stem_has_foreign_file(disambiguated):
+            return disambiguated
+        counter = 2
+        while True:
+            cand = f"{disambiguated}-{counter}"
+            if not _stem_has_foreign_file(cand):
+                return cand
+            counter += 1
+
     if owned_stem == disambiguated and not _stem_has_foreign_file(disambiguated):
         return disambiguated
     if _extract_we_bridge_id_from_stem(base) is not None:
-        return disambiguated
+        return _pick_disambiguated()
     if not _stem_has_foreign_file(base):
         return base
-    return disambiguated
+    return _pick_disambiguated()
 
 
 def _cleanup_legacy_we_video_files(
@@ -1290,24 +1302,63 @@ def _cleanup_legacy_we_scene_files(
             pass
 
 
+def _file_source_fingerprint(path: Path) -> dict[str, Any]:
+    resolved = path.resolve()
+    st = resolved.stat()
+    return {
+        "source_path": str(resolved),
+        "source_size": int(st.st_size),
+        "source_mtime_ns": int(st.st_mtime_ns),
+        "source_ino": int(st.st_ino),
+    }
+
+
+def _we_video_source_matches(
+    idx_entry: dict[str, Any] | None,
+    current_fp: dict[str, Any],
+    *,
+    dest_path: Path,
+) -> bool | None:
+    if not isinstance(idx_entry, dict):
+        return None
+    if not all(k in idx_entry for k in ("source_path", "source_size", "source_mtime_ns")):
+        return None
+    recorded_media = str(idx_entry.get("media_path") or "").strip()
+    if recorded_media:
+        try:
+            if os.path.realpath(recorded_media) != os.path.realpath(str(dest_path)):
+                return False
+        except OSError:
+            return False
+    if str(idx_entry.get("source_path") or "") != current_fp["source_path"]:
+        return False
+    if idx_entry.get("source_size") != current_fp["source_size"]:
+        return False
+    if idx_entry.get("source_mtime_ns") != current_fp["source_mtime_ns"]:
+        return False
+    if "source_ino" in idx_entry and idx_entry.get("source_ino") != current_fp["source_ino"]:
+        return False
+    return True
+
+
 def _update_we_video_index(
     clean_id: str,
     info: dict[str, Any],
     media_path: Path,
     *,
+    source_fp: dict[str, Any] | None = None,
     data_dir: Path | None = None,
 ) -> None:
-    update_we_index(
-        clean_id,
-        {
-            "we_type": "video",
-            "title": info["title"],
-            "item_dir": info["item_dir"],
-            "media_path": str(media_path),
-            "updated_at": int(time.time()),
-        },
-        data_dir=data_dir,
-    )
+    entry: dict[str, Any] = {
+        "we_type": "video",
+        "title": info["title"],
+        "item_dir": info["item_dir"],
+        "media_path": str(media_path),
+        "updated_at": int(time.time()),
+    }
+    if source_fp is not None:
+        entry.update(source_fp)
+    update_we_index(clean_id, entry, data_dir=data_dir)
 
 
 def scan_downloaded_files(dest_dir: Path, *, data_dir: Path | None = None) -> dict[str, str]:
@@ -2388,24 +2439,25 @@ def handle_video_opt_batch(
                 progress_span=1.0 / total if total > 0 else 1.0,
             )
             if entry.name != dst_path.name:
+                old_paths = {str(entry), os.path.abspath(str(entry))}
                 try:
-                    entry.unlink()
+                    old_paths.add(os.path.realpath(str(entry)))
                 except OSError:
                     pass
                 try:
-                    entry_real = os.path.realpath(str(entry))
-                    we_index = load_we_index(data_dir)
-                    for wid, meta_entry in we_index.items():
-                        if not isinstance(meta_entry, dict):
-                            continue
-                        old_media = str(meta_entry.get("media_path") or "").strip()
-                        if old_media and os.path.realpath(old_media) == entry_real:
-                            updated = dict(meta_entry)
-                            updated["media_path"] = str(dst_path)
-                            updated["updated_at"] = int(time.time())
-                            update_we_index(str(wid), updated, data_dir=data_dir)
+                    repoint_we_index_media(old_paths, dst_path, data_dir=data_dir)
                 except Exception:
-                    pass
+                    try:
+                        dst_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    raise
+                try:
+                    entry.unlink()
+                except OSError as exc:
+                    warnings.append(
+                        f"Converted {entry.name} to {dst_path.name}, but could not remove original: {exc}"
+                    )
             optimized += 1
             bytes_before += size_before
             bytes_after += int(res["bytes_after"])
@@ -2464,13 +2516,25 @@ def download_media(
 
     resp_headers = getattr(resp, "headers", None)
     raw_len = resp_headers.get("Content-Length") if resp_headers else None
-    total_bytes = _clamp_int(raw_len, 0, 0, max_bytes * 10)
-    if total_bytes > max_bytes:
-        if hasattr(resp, "close"):
-            resp.close()
-        raise DownloaderError(
-            f"Remote file exceeds max size limit ({max_bytes // (1024 * 1024)} MiB)"
-        )
+    raw_encoding = (
+        str(resp_headers.get("Content-Encoding") or "").strip().lower()
+        if resp_headers
+        else ""
+    )
+    expected_bytes: int | None = None
+    if raw_len is not None:
+        len_str = str(raw_len).strip()
+        if len_str.isascii() and len_str.isdigit():
+            parsed_len = int(len_str)
+            if parsed_len > max_bytes:
+                if hasattr(resp, "close"):
+                    resp.close()
+                raise DownloaderError(
+                    f"Remote file exceeds max size limit ({max_bytes // (1024 * 1024)} MiB)"
+                )
+            if not raw_encoding or raw_encoding == "identity":
+                expected_bytes = parsed_len
+    total_bytes = expected_bytes or 0
 
     fd, part_path = _open_part_file(dest_dir, source, item_id)
     committed = False
@@ -2510,6 +2574,10 @@ def download_media(
             os.fsync(out.fileno())
             if downloaded == 0:
                 raise DownloaderError("Downloaded file is empty")
+            if expected_bytes is not None and downloaded != expected_bytes:
+                raise DownloaderError(
+                    f"Incomplete download: received {downloaded} of {expected_bytes} bytes"
+                )
             ext = detect_media_extension(bytes(header_buf), media_type)
             if ext is None:
                 raise DownloaderError(f"Downloaded content is not a valid {media_type} file")
@@ -2897,6 +2965,21 @@ def load_we_properties(data_dir: Path | None = None) -> dict[str, dict[str, Any]
         return {}
 
 
+@contextmanager
+def _locked_json_file(target_path: Path):
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = target_path.with_name(f"{target_path.name}.lock")
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
 def save_we_properties(
     workshop_id: str,
     props: dict[str, Any] | None,
@@ -2904,20 +2987,24 @@ def save_we_properties(
     data_dir: Path | None = None,
 ) -> None:
     clean_id = validate_workshop_id(workshop_id)
-    all_props = load_we_properties(data_dir)
-    if not props:
-        all_props.pop(clean_id, None)
-    else:
-        all_props[clean_id] = props
-    _atomic_write_json(we_properties_path(data_dir), all_props)
+    target = we_properties_path(data_dir)
+    with _locked_json_file(target):
+        all_props = load_we_properties(data_dir)
+        if not props:
+            all_props.pop(clean_id, None)
+        else:
+            all_props[clean_id] = props
+        _atomic_write_json(target, all_props)
 
 
 def remove_we_index(workshop_id: str, *, data_dir: Path | None = None) -> None:
     clean_id = validate_workshop_id(workshop_id)
-    idx = load_we_index(data_dir)
-    if clean_id in idx:
-        idx.pop(clean_id, None)
-        _atomic_write_json(we_index_path(data_dir), idx)
+    target = we_index_path(data_dir)
+    with _locked_json_file(target):
+        idx = load_we_index(data_dir)
+        if clean_id in idx:
+            idx.pop(clean_id, None)
+            _atomic_write_json(target, idx)
 
 
 def steamcmd_download_root(data_dir: Path | None = None) -> Path:
@@ -3545,7 +3632,7 @@ def find_local_workshop_dir(
 def _atomic_write_json(target_path: Path, payload: dict[str, Any]) -> None:
     target_path.parent.mkdir(parents=True, exist_ok=True)
     raw = json.dumps(payload, indent=2, sort_keys=True).encode("utf-8")
-    fd, tmp_path = _open_part_file(target_path.parent, "we-index", str(os.getpid()))
+    fd, tmp_path = _open_part_file(target_path.parent, target_path.stem or "we-json", str(os.getpid()))
     try:
         with os.fdopen(fd, "wb") as handle:
             handle.write(raw)
@@ -3578,9 +3665,47 @@ def update_we_index(
     data_dir: Path | None = None,
 ) -> None:
     clean_id = validate_workshop_id(workshop_id)
-    idx = load_we_index(data_dir)
-    idx[clean_id] = entry
-    _atomic_write_json(we_index_path(data_dir), idx)
+    target = we_index_path(data_dir)
+    with _locked_json_file(target):
+        idx = load_we_index(data_dir)
+        idx[clean_id] = entry
+        _atomic_write_json(target, idx)
+
+
+def repoint_we_index_media(
+    old_paths: set[str],
+    new_path: Path,
+    *,
+    data_dir: Path | None = None,
+) -> int:
+    if not old_paths:
+        return 0
+    target = we_index_path(data_dir)
+    if not target.is_file():
+        return 0
+    with _locked_json_file(target):
+        idx = load_we_index(data_dir)
+        changed = 0
+        for wid, meta_entry in idx.items():
+            if not isinstance(meta_entry, dict):
+                continue
+            old_media = str(meta_entry.get("media_path") or "").strip()
+            if not old_media:
+                continue
+            old_candidates = {old_media}
+            try:
+                old_candidates.add(os.path.realpath(old_media))
+            except OSError:
+                pass
+            if old_candidates & old_paths:
+                updated = dict(meta_entry)
+                updated["media_path"] = str(new_path)
+                updated["updated_at"] = int(time.time())
+                idx[wid] = updated
+                changed += 1
+        if changed > 0:
+            _atomic_write_json(target, idx)
+        return changed
 
 
 def _atomic_copy_file(src_path: Path, dst_path: Path, *, max_bytes: int, prefix: str, item_id: str) -> None:
@@ -3775,6 +3900,7 @@ def prepare_we_item(
     emit: Emitter = emit_event,
     video_optimize: dict[str, Any] | None = None,
     refresh_preview: bool = False,
+    force: bool = False,
 ) -> dict[str, Any]:
     clean_id = validate_workshop_id(workshop_id)
     opt_cfg = validate_video_optimize_config(video_optimize)
@@ -3798,13 +3924,17 @@ def prepare_we_item(
         try:
             if media_src.stat().st_size > MAX_LOCAL_WE_VIDEO_BYTES:
                 raise DownloaderError("Workshop video file exceeded size limit")
+            src_fp = _file_source_fingerprint(media_src)
+            prev_idx_entry = load_we_index(data_dir).get(clean_id)
             if opt_cfg["enabled"]:
                 opt_mp4 = dest_dir / f"{stem}.mp4"
                 if (
-                    opt_mp4.exists()
+                    not force
+                    and opt_mp4.exists()
                     and not opt_mp4.is_symlink()
                     and opt_mp4.is_file()
                     and not _is_samefile(opt_mp4, media_src)
+                    and _we_video_source_matches(prev_idx_entry, src_fp, dest_path=opt_mp4) is not False
                 ):
                     cached_meta = probe_video_stream(
                         opt_mp4, which=which, run_cmd=run_cmd, detected_ext="mp4"
@@ -3813,7 +3943,9 @@ def prepare_we_item(
                         _cleanup_legacy_we_video_files(
                             dest_dir, clean_id, opt_mp4, data_dir=data_dir
                         )
-                        _update_we_video_index(clean_id, info, opt_mp4, data_dir=data_dir)
+                        _update_we_video_index(
+                            clean_id, info, opt_mp4, source_fp=src_fp, data_dir=data_dir
+                        )
                         return {
                             "type": "done",
                             "id": clean_id,
@@ -3827,13 +3959,15 @@ def prepare_we_item(
                         }
                 legacy_mp4 = dest_dir / f"steam-{clean_id}.mp4"
                 if (
-                    legacy_mp4.name != opt_mp4.name
+                    not force
+                    and legacy_mp4.name != opt_mp4.name
                     and not opt_mp4.exists()
                     and not opt_mp4.is_symlink()
                     and legacy_mp4.exists()
                     and not legacy_mp4.is_symlink()
                     and legacy_mp4.is_file()
                     and not _is_samefile(legacy_mp4, media_src)
+                    and _we_video_source_matches(prev_idx_entry, src_fp, dest_path=legacy_mp4) is not False
                 ):
                     legacy_meta = probe_video_stream(
                         legacy_mp4, which=which, run_cmd=run_cmd, detected_ext="mp4"
@@ -3843,7 +3977,9 @@ def prepare_we_item(
                         _cleanup_legacy_we_video_files(
                             dest_dir, clean_id, opt_mp4, data_dir=data_dir
                         )
-                        _update_we_video_index(clean_id, info, opt_mp4, data_dir=data_dir)
+                        _update_we_video_index(
+                            clean_id, info, opt_mp4, source_fp=src_fp, data_dir=data_dir
+                        )
                         return {
                             "type": "done",
                             "id": clean_id,
@@ -3882,7 +4018,9 @@ def prepare_we_item(
                         _cleanup_legacy_we_video_files(
                             dest_dir, clean_id, opt_mp4, data_dir=data_dir
                         )
-                        _update_we_video_index(clean_id, info, opt_mp4, data_dir=data_dir)
+                        _update_we_video_index(
+                            clean_id, info, opt_mp4, source_fp=src_fp, data_dir=data_dir
+                        )
                         return {
                             "type": "done",
                             "id": clean_id,
@@ -3906,13 +4044,38 @@ def prepare_we_item(
                     final_path.unlink(missing_ok=True)
                 except OSError:
                     pass
-            if not final_path.exists() and not final_path.is_symlink():
+            final_fresh = False
+            if final_path.is_symlink():
+                try:
+                    final_fresh = (
+                        final_path.exists()
+                        and not force
+                        and final_path.resolve() == media_src.resolve()
+                    )
+                except OSError:
+                    final_fresh = False
+            elif final_path.exists() and final_path.is_file():
+                if _is_samefile(final_path, media_src):
+                    final_fresh = True
+                elif not force:
+                    final_fresh = (
+                        _we_video_source_matches(prev_idx_entry, src_fp, dest_path=final_path) is True
+                    )
+            if not final_fresh:
                 legacy_same = dest_dir / f"steam-{clean_id}.{ext}"
-                if (
-                    legacy_same.name != final_path.name
-                    and (legacy_same.is_symlink() or legacy_same.is_file())
-                    and (legacy_same.is_symlink() or _is_samefile(legacy_same, media_src))
-                ):
+                can_migrate_legacy = False
+                if not force and legacy_same.name != final_path.name:
+                    if legacy_same.is_symlink():
+                        try:
+                            can_migrate_legacy = (
+                                legacy_same.exists()
+                                and legacy_same.resolve() == media_src.resolve()
+                            )
+                        except OSError:
+                            can_migrate_legacy = False
+                    elif legacy_same.is_file():
+                        can_migrate_legacy = _is_samefile(legacy_same, media_src)
+                if can_migrate_legacy:
                     os.replace(str(legacy_same), str(final_path))
                 else:
                     tmp_link = dest_dir / f".steam-{clean_id}.{os.getpid()}.link"
@@ -3945,7 +4108,9 @@ def prepare_we_item(
                             item_id=clean_id,
                         )
             _cleanup_legacy_we_video_files(dest_dir, clean_id, final_path, data_dir=data_dir)
-            _update_we_video_index(clean_id, info, final_path, data_dir=data_dir)
+            _update_we_video_index(
+                clean_id, info, final_path, source_fp=src_fp, data_dir=data_dir
+            )
         except OSError as exc:
             raise DownloaderError(f"Failed to prepare Workshop video: {exc}") from exc
         return {
@@ -4664,7 +4829,7 @@ def _run_steamcmd_for_item(
     emit: Emitter,
     data_dir: Path | None = None,
     popen: Callable[..., Any] = subprocess.Popen,
-) -> bool:
+) -> tuple[int, bool]:
     global _active_child
     install_root.mkdir(parents=True, exist_ok=True)
     proc_env = {**os.environ, **steamcmd_env_vars(data_dir)}
@@ -4705,11 +4870,36 @@ def _run_steamcmd_for_item(
                     )
                 if is_steamcmd_auth_error(line):
                     auth_error = True
-        child.wait()
+        rc = child.wait()
+        if rc is None:
+            rc = getattr(child, "returncode", 0)
     finally:
         if _active_child is child:
             _active_child = None
-    return auth_error
+    return (int(rc) if rc is not None else 1, auth_error)
+
+
+def _next_missing_we_item(
+    start_id: str,
+    workshop_dir: str,
+    *,
+    data_dir: Path | None = None,
+) -> str | None:
+    current = validate_workshop_id(start_id)
+    visited: set[str] = set()
+    for _ in range(MAX_PRESET_DEPTH):
+        if current in visited:
+            raise DownloaderError("Wallpaper Engine preset dependency cycle detected")
+        visited.add(current)
+        local_dir = find_local_workshop_dir(current, workshop_dir, data_dir=data_dir)
+        if local_dir is None:
+            return current
+        doc = read_we_project(local_dir)
+        dep_id = extract_we_dependency(doc)
+        if dep_id is None:
+            return None
+        current = dep_id
+    raise DownloaderError("Wallpaper Engine preset dependency chain is too deep")
 
 
 def handle_steam_prepare(
@@ -4724,6 +4914,7 @@ def handle_steam_prepare(
     workshop_id = validate_workshop_id(request.get("id"))
     dest_dir = _resolve_dest_dir(str(request.get("dest_dir") or ""))
     workshop_dir = str(request.get("workshop_dir") or "").strip()
+    force = bool(request.get("force", False))
     local_dir = find_local_workshop_dir(workshop_id, workshop_dir, data_dir=data_dir)
     if local_dir is None:
         raise DownloaderError(
@@ -4742,6 +4933,7 @@ def handle_steam_prepare(
         popen=popen,
         emit=emit,
         video_optimize=request.get("video_optimize"),
+        force=force,
     )
 
 
@@ -4761,11 +4953,14 @@ def handle_steam_download(
     force = bool(request.get("force", False))
     mode = str(request.get("mode") or "steamcmd").strip().lower()
     video_optimize = request.get("video_optimize")
-    roots = candidate_workshop_dirs(workshop_dir, data_dir=data_dir)
 
     if not force:
-        existing_local = find_local_workshop_dir(workshop_id, workshop_dir, data_dir=data_dir)
-        if existing_local is not None:
+        first_missing = _next_missing_we_item(workshop_id, workshop_dir, data_dir=data_dir)
+        if first_missing is None:
+            existing_local = find_local_workshop_dir(workshop_id, workshop_dir, data_dir=data_dir)
+            if existing_local is None:
+                raise DownloaderError(f"Workshop item {workshop_id} could not be located")
+            roots = candidate_workshop_dirs(workshop_dir, data_dir=data_dir)
             return prepare_we_item(
                 existing_local,
                 workshop_id,
@@ -4778,7 +4973,11 @@ def handle_steam_download(
                 popen=popen,
                 emit=emit,
                 video_optimize=video_optimize,
+                force=False,
             )
+        to_fetch = first_missing
+    else:
+        to_fetch = workshop_id
 
     if mode == "auto":
         running = is_steam_client_running() if steam_running is None else bool(steam_running)
@@ -4797,14 +4996,13 @@ def handle_steam_download(
         )
 
     install_root = steamcmd_download_root(data_dir)
-    to_fetch = workshop_id
-    visited: set[str] = set()
+    fetched: set[str] = set()
     for _ in range(MAX_WE_DEPENDENCY_DOWNLOADS):
-        if to_fetch in visited:
+        if to_fetch in fetched:
             raise DownloaderError("Wallpaper Engine preset dependency cycle detected")
-        visited.add(to_fetch)
+        fetched.add(to_fetch)
 
-        auth_error = _run_steamcmd_for_item(
+        rc, auth_error = _run_steamcmd_for_item(
             steamcmd_bin,
             username,
             install_root,
@@ -4813,29 +5011,33 @@ def handle_steam_download(
             data_dir=data_dir,
             popen=popen,
         )
-        roots = candidate_workshop_dirs(workshop_dir, data_dir=data_dir)
+        if auth_error:
+            return {
+                "type": "error",
+                "code": "steam_auth_required",
+                "message": (
+                    "SteamCMD login required. Click 'Sign in with SteamCMD' in Settings > "
+                    "Wallpaper Engine (runs once via official Valve SteamCMD), then retry."
+                ),
+            }
+        if rc != 0:
+            raise DownloaderError(
+                f"SteamCMD failed to download Workshop item {to_fetch} (exit {rc}). "
+                "Existing local files were preserved."
+            )
         item_dir = find_local_workshop_dir(to_fetch, workshop_dir, data_dir=data_dir)
         if item_dir is None:
-            if auth_error:
-                return {
-                    "type": "error",
-                    "code": "steam_auth_required",
-                    "message": (
-                        "SteamCMD login required. Click 'Sign in with SteamCMD' in Settings > "
-                        "Wallpaper Engine (runs once via official Valve SteamCMD), then retry."
-                    ),
-                }
             raise DownloaderError(
                 f"SteamCMD did not download Workshop item {to_fetch}. Verify that your Steam "
                 "account owns Wallpaper Engine and is logged in to SteamCMD."
             )
-        doc = read_we_project(item_dir)
-        dep_id = extract_we_dependency(doc)
-        if dep_id is None:
+        next_missing = _next_missing_we_item(to_fetch, workshop_dir, data_dir=data_dir)
+        if next_missing is None:
             break
-        if find_local_workshop_dir(dep_id, workshop_dir, data_dir=data_dir) is not None:
-            break
-        to_fetch = dep_id
+        to_fetch = next_missing
+    else:
+        if _next_missing_we_item(workshop_id, workshop_dir, data_dir=data_dir) is not None:
+            raise DownloaderError("Wallpaper Engine preset dependency chain exceeded download limit")
 
     final_dir = find_local_workshop_dir(workshop_id, workshop_dir, data_dir=data_dir)
     if final_dir is None:
@@ -4853,6 +5055,7 @@ def handle_steam_download(
         popen=popen,
         emit=emit,
         video_optimize=video_optimize,
+        force=force,
     )
 
 
@@ -5205,6 +5408,65 @@ def handle_steam_properties_set(
     }
 
 
+def _build_preserved_paper_assignments(
+    paper_bin: str,
+    target_output: str,
+    *,
+    run_cmd: Callable[..., Any] = subprocess.run,
+) -> list[dict[str, Any]] | None:
+    try:
+        status_proc = run_cmd(
+            [paper_bin, "status"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if status_proc.returncode != 0:
+            return None
+        payload = json.loads((status_proc.stdout or "").strip() or "{}")
+    except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    result = payload.get("result")
+    if not isinstance(result, dict):
+        return None
+    raw_assignments = result.get("assignments")
+    if not isinstance(raw_assignments, list):
+        return None
+    if target_output == "*":
+        return []
+    seen_outputs: set[str] = {target_output}
+    preserved: list[dict[str, Any]] = []
+    allowed_keys = ("fill_mode", "background", "mute", "volume", "system_audio", "layer")
+    for item in raw_assignments:
+        if not isinstance(item, dict):
+            continue
+        src = item.get("source")
+        if not isinstance(src, dict):
+            continue
+        kept_outputs: list[str] = []
+        for out in item.get("outputs") or []:
+            try:
+                clean_out = validate_output_name(str(out), allow_empty=False)
+            except DownloaderError:
+                continue
+            if clean_out == "*" or clean_out in seen_outputs:
+                continue
+            seen_outputs.add(clean_out)
+            kept_outputs.append(clean_out)
+        if not kept_outputs:
+            continue
+        entry: dict[str, Any] = {"outputs": kept_outputs, "source": src}
+        for key in allowed_keys:
+            if key in item and item[key] is not None:
+                entry[key] = item[key]
+        preserved.append(entry)
+    return preserved
+
+
 def _stop_outputs_for_workshop_id(
     workshop_id: str,
     *,
@@ -5478,23 +5740,26 @@ def handle_we_control(
                 "dim": surface_dim,
             }
 
-        def _invoke_apply() -> Any:
-            if policy:
+        def _invoke_apply(
+            extra_assignments: list[dict[str, Any]] | None = None,
+            replace_all: bool = False,
+        ) -> Any:
+            if policy or replace_all or extra_assignments:
                 source_obj: dict[str, Any] = {"kind": "we", "path": info["item_dir"]}
                 if saved_props:
                     source_obj["properties"] = saved_props
-                manifest = {
-                    "assignments": [
-                        {
-                            "outputs": [output],
-                            "source": source_obj,
-                            "mute": mute,
-                            "layer": layer,
-                        }
-                    ],
-                    "replace_all": False,
-                    "policy": policy,
+                target_assignment: dict[str, Any] = {
+                    "outputs": [output],
+                    "source": source_obj,
+                    "mute": mute,
+                    "layer": layer,
                 }
+                manifest: dict[str, Any] = {
+                    "assignments": [*(extra_assignments or []), target_assignment],
+                    "replace_all": bool(replace_all),
+                }
+                if policy:
+                    manifest["policy"] = policy
                 return run_cmd(
                     [paper_bin, "apply", "--manifest", "-"],
                     input=json.dumps(manifest, separators=(",", ":"), ensure_ascii=False),
@@ -5537,18 +5802,24 @@ def handle_we_control(
             in (proc.stderr or proc.stdout or "").lower()
             and _is_unix_socket(sock)
         ):
-            try:
-                run_cmd(
-                    [paper_bin, "stop", output],
-                    stdin=subprocess.DEVNULL,
-                    capture_output=True,
-                    text=True,
-                    timeout=10,
-                    check=False,
-                )
-            except (OSError, subprocess.SubprocessError):
-                pass
-            proc = _invoke_apply()
+            preserved = _build_preserved_paper_assignments(
+                paper_bin, output, run_cmd=run_cmd
+            )
+            if preserved is not None:
+                proc = _invoke_apply(extra_assignments=preserved, replace_all=True)
+            else:
+                try:
+                    run_cmd(
+                        [paper_bin, "stop", output],
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                        check=False,
+                    )
+                except (OSError, subprocess.SubprocessError):
+                    pass
+                proc = _invoke_apply(replace_all=False)
 
         if proc.returncode != 0:
             if _is_unix_socket(sock):
