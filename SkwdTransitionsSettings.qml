@@ -14,6 +14,14 @@ PluginSettings {
 
     readonly property string prepBin: String(Qt.resolvedUrl("./tools/dms-draw-prep/target/release/dms-draw-prep")).replace("file://", "")
     readonly property string lockFile: String(Qt.resolvedUrl("./models.lock.json")).replace("file://", "")
+    readonly property string downloaderScript: {
+        const raw = String(Qt.resolvedUrl("./scripts/wallpaper_downloader.py")).replace(/^file:\/\//, "");
+        try {
+            return decodeURIComponent(raw);
+        } catch (e) {
+            return raw;
+        }
+    }
 
     property bool packReady: false
     property string packSource: "checking"
@@ -21,6 +29,9 @@ PluginSettings {
     property int cachedEntries: 0
     property real cacheBytes: 0
     property int folderImages: -1
+    property int folderCached: -1
+    property int folderPending: -1
+    property bool folderExists: true
 
     property bool packBusy: false
     property real packProgress: 0.0
@@ -30,8 +41,53 @@ PluginSettings {
     property real workProgress: 0.0
     property string workStageText: ""
 
+    property bool weSteamcmdReady: false
+    property string weSteamcmdPath: ""
+    property bool weSteamRunning: false
+    property bool wePaperReady: false
+    property string wePaperPath: ""
+    property int weLocalTotal: 0
+    property int weLocalVideos: 0
+    property int weLocalScenes: 0
+    property bool weInstallBusy: false
+    property real weInstallProgress: 0.0
+    property string weStatusMessage: ""
+    property string weErrorMessage: ""
+    property bool _weInstallDone: false
+    property bool _weInstallCancelled: false
+    property var _weStatusPayload: null
+    property var _weLoginPayload: null
+
+    property bool videoOptStatusLoaded: false
+    property bool videoOptStatusLoading: false
+    property bool videoOptFfmpegReady: false
+    property bool videoOptFfprobeReady: false
+    property string videoOptEncoderName: ""
+    property bool videoOptEncoderHardware: false
+    property string videoOptEncoderLabel: "Unavailable"
+    property int videoOptTotalVideos: 0
+    property int videoOptNeedsCount: 0
+    property real videoOptTotalBytes: 0
+    property bool videoOptBatchBusy: false
+    property real videoOptBatchProgress: 0.0
+    property string videoOptBatchStage: ""
+    property string videoOptBatchSummary: ""
+    property string videoOptError: ""
+    property string videoOptBatchError: ""
+    property string _videoOptScannedDir: ""
+    property int _videoOptStatusSeq: 0
+    property int _videoOptStatusActiveSeq: 0
+    property bool _videoOptStatusRestartPending: false
+    property bool _videoOptBatchCancelled: false
+    property bool _videoOptBatchDone: false
+    property var _videoOptStatusPayload: null
+    property var _videoOptBatchPayload: null
+
     property bool _imagePickerShowQueued: false
     readonly property string activeCurrentFile: currentWallpaperFile()
+    readonly property string resolvedVideoOptDir: resolvedDownloadDir()
+
+    onResolvedVideoOptDirChanged: root.invalidateVideoOptStatus()
 
     readonly property var effectFamilies: [
         { id: "studio", label: "Studio" },
@@ -269,20 +325,26 @@ PluginSettings {
         return /\.(mp4|mkv|webm|mov|m4v|avi|ogv)$/i.test(clean);
     }
 
+    function isInternalCachePath(path) {
+        const p = stripFileScheme(path);
+        return p.indexOf("/.cache/dms/") >= 0;
+    }
+
     function currentWallpaperFile() {
         const screens = Quickshell.screens || [];
         for (let i = 0; i < screens.length; i++) {
             const name = screens[i].name;
-            const raw = typeof SessionData.getMonitorWallpaperImage === "function"
-                ? (SessionData.getMonitorWallpaperImage(name) || "")
-                : (SessionData.getMonitorWallpaper(name) || "");
+            const raw = (SessionData.getMonitorWallpaper(name) || "")
+                || (typeof SessionData.getMonitorWallpaperImage === "function"
+                    ? (SessionData.getMonitorWallpaperImage(name) || "")
+                    : "");
             const candidate = stripFileScheme(raw);
-            if (candidate && !candidate.startsWith("#") && !isVideoPath(candidate)) {
+            if (candidate && !candidate.startsWith("#") && !isVideoPath(candidate) && !isInternalCachePath(candidate)) {
                 return candidate;
             }
         }
         const fallback = stripFileScheme(SessionData.wallpaperPath || "");
-        return (fallback && !fallback.startsWith("#") && !isVideoPath(fallback)) ? fallback : "";
+        return (fallback && !fallback.startsWith("#") && !isVideoPath(fallback) && !isInternalCachePath(fallback)) ? fallback : "";
     }
 
     function baseName(path) {
@@ -292,12 +354,106 @@ PluginSettings {
     }
 
     function resolvedFolder() {
-        const configured = (folderSetting.value || "").trim();
-        if (configured !== "") return stripFileScheme(configured);
+        const configured = stripFileScheme(String(folderSetting.value || "").trim());
+        if (configured !== "") return configured;
+        const dl = stripFileScheme(String(
+            (typeof downloadFolderSetting !== "undefined" && downloadFolderSetting.value !== undefined)
+                ? downloadFolderSetting.value
+                : root.loadValue("downloadFolder", "")
+        || "").trim());
+        if (dl !== "") return dl;
+        if (typeof SessionData !== "undefined") {
+            const cycling = stripFileScheme(String(SessionData.wallpaperCyclingFolderPath || "").trim());
+            if (cycling !== "") return cycling;
+        }
         const wp = activeCurrentFile;
-        if (!wp) return "";
-        const slash = wp.lastIndexOf("/");
-        return slash > 0 ? wp.substring(0, slash) : "";
+        if (wp) {
+            const slash = wp.lastIndexOf("/");
+            if (slash > 0) return wp.substring(0, slash);
+        }
+        if (typeof SessionData !== "undefined") {
+            const screens = Quickshell.screens || [];
+            for (let i = 0; i < screens.length; i++) {
+                const name = screens[i].name;
+                const raw = (SessionData.getMonitorWallpaper(name) || "")
+                    || (typeof SessionData.getMonitorWallpaperImage === "function"
+                        ? (SessionData.getMonitorWallpaperImage(name) || "")
+                        : "");
+                const candidate = stripFileScheme(raw);
+                if (candidate && !candidate.startsWith("#") && !isInternalCachePath(candidate)) {
+                    const idx = candidate.lastIndexOf("/");
+                    if (idx > 0) return candidate.substring(0, idx);
+                }
+            }
+            const fallback = stripFileScheme(SessionData.wallpaperPath || "");
+            if (fallback && !fallback.startsWith("#") && !isInternalCachePath(fallback)) {
+                const idx = fallback.lastIndexOf("/");
+                if (idx > 0) return fallback.substring(0, idx);
+            }
+        }
+        return "~/Pictures/Wallpapers";
+    }
+
+    function resolvedDownloadDir() {
+        const dl = stripFileScheme(String(
+            (typeof downloadFolderSetting !== "undefined" && downloadFolderSetting.value !== undefined)
+                ? downloadFolderSetting.value
+                : root.loadValue("downloadFolder", "")
+        || "").trim());
+        if (dl !== "")
+            return dl;
+        const wf = stripFileScheme(String(
+            (typeof folderSetting !== "undefined" && folderSetting.value !== undefined)
+                ? folderSetting.value
+                : root.loadValue("wallpapersFolder", "")
+        || "").trim());
+        if (wf !== "")
+            return wf;
+        if (typeof SessionData !== "undefined") {
+            const cycling = stripFileScheme(String(SessionData.wallpaperCyclingFolderPath || "").trim());
+            if (cycling !== "" && !isInternalCachePath(cycling))
+                return cycling;
+            const wp = stripFileScheme(String(SessionData.wallpaperPath || "").trim());
+            if (wp !== "" && !wp.startsWith("#") && !isInternalCachePath(wp)) {
+                const idx = wp.lastIndexOf("/");
+                if (idx > 0)
+                    return wp.substring(0, idx);
+            }
+        }
+        return "~/Pictures/Wallpapers";
+    }
+
+    function videoOptConfigPayload(enabledOverride) {
+        const resVal = String(
+            (typeof videoMaxResolutionSetting !== "undefined" && videoMaxResolutionSetting.value)
+                ? videoMaxResolutionSetting.value
+                : root.loadValue("videoMaxResolution", "1080p")
+        ).trim().toLowerCase() || "1080p";
+        const fpsStr = String(
+            (typeof videoMaxFpsSetting !== "undefined" && videoMaxFpsSetting.value !== undefined && videoMaxFpsSetting.value !== "")
+                ? videoMaxFpsSetting.value
+                : root.loadValue("videoMaxFps", "30")
+        ).trim();
+        const fpsParsed = parseInt(fpsStr, 10);
+        const maxFps = isNaN(fpsParsed) ? 30 : fpsParsed;
+        const encVal = String(
+            (typeof videoEncoderModeSetting !== "undefined" && videoEncoderModeSetting.value)
+                ? videoEncoderModeSetting.value
+                : root.loadValue("videoEncoderMode", "auto")
+        ).trim().toLowerCase() || "auto";
+        const stripVal = (typeof videoStripAudioSetting !== "undefined")
+            ? !!videoStripAudioSetting.value
+            : !!root.loadValue("videoStripAudio", true);
+        const enabledVal = enabledOverride !== undefined
+            ? !!enabledOverride
+            : !!root.loadValue("videoOptimizeEnabled", false);
+        return {
+            enabled: enabledVal,
+            max_resolution: resVal,
+            max_fps: maxFps,
+            encoder: encVal,
+            strip_audio: stripVal
+        };
     }
 
     function formatSize(bytes) {
@@ -359,7 +515,153 @@ PluginSettings {
         statusProc.running = true;
     }
 
+    function refreshWeStatus() {
+        root._weStatusPayload = {
+            action: "steam_status",
+            workshop_dir: String(root.loadValue("steamWorkshopDir", "") || "").trim()
+        };
+        weStatusProc.running = false;
+        weStatusProc.running = true;
+    }
+
+    function _launchVideoOptStatusProc() {
+        if (!root._videoOptStatusRestartPending || root.videoOptBatchBusy || videoOptStatusProc.running)
+            return;
+        const targetDir = root.resolvedDownloadDir();
+        root._videoOptScannedDir = targetDir;
+        root._videoOptStatusRestartPending = false;
+        root._videoOptStatusActiveSeq = root._videoOptStatusSeq;
+        root.videoOptStatusLoading = true;
+        root.videoOptError = "";
+        root._videoOptStatusPayload = {
+            action: "video_opt_status",
+            dest_dir: targetDir,
+            video_optimize: root.videoOptConfigPayload(false)
+        };
+        videoOptStatusProc.running = true;
+    }
+
+    function invalidateVideoOptStatus() {
+        const currentDir = root.resolvedDownloadDir();
+        if (root._videoOptScannedDir !== "" && currentDir === root._videoOptScannedDir)
+            return;
+        if (!root.videoOptStatusLoaded && !root.videoOptStatusLoading && root._videoOptScannedDir === ""
+            && !videoOptStatusProc.running && !root._videoOptStatusRestartPending)
+            return;
+
+        root._videoOptStatusSeq += 1;
+        root._videoOptStatusRestartPending = false;
+        root.videoOptStatusLoaded = false;
+        root.videoOptTotalVideos = 0;
+        root.videoOptNeedsCount = 0;
+        root.videoOptTotalBytes = 0;
+        root.videoOptError = "";
+        root._videoOptScannedDir = "";
+        if (!root.videoOptBatchBusy) {
+            root.videoOptBatchSummary = "";
+            root.videoOptBatchError = "";
+        }
+
+        if (videoOptSection.expanded && !root.videoOptBatchBusy) {
+            root.refreshVideoOptStatus();
+        } else {
+            root.videoOptStatusLoading = false;
+            if (videoOptStatusProc.running)
+                videoOptStatusProc.running = false;
+        }
+    }
+
+    function refreshVideoOptStatus() {
+        if (root.videoOptBatchBusy)
+            return;
+        root._videoOptStatusSeq += 1;
+        root._videoOptStatusRestartPending = true;
+        root.videoOptStatusLoading = true;
+        root.videoOptError = "";
+        if (videoOptStatusProc.running) {
+            videoOptStatusProc.running = false;
+            return;
+        }
+        root._launchVideoOptStatusProc();
+    }
+
+    function startVideoOptBatch() {
+        if (root.videoOptBatchBusy || !root.videoOptFfmpegReady || !root.videoOptFfprobeReady || root.videoOptEncoderName === "")
+            return;
+        root._videoOptStatusRestartPending = false;
+        root._videoOptBatchCancelled = false;
+        root._videoOptBatchDone = false;
+        root.videoOptBatchBusy = true;
+        root.videoOptBatchProgress = 0.0;
+        root.videoOptBatchStage = "Scanning video library...";
+        root.videoOptBatchSummary = "";
+        root.videoOptBatchError = "";
+        root._videoOptBatchPayload = {
+            action: "video_opt_batch",
+            dest_dir: root.resolvedDownloadDir(),
+            video_optimize: root.videoOptConfigPayload(true)
+        };
+        videoOptBatchProc.running = false;
+        videoOptBatchProc.running = true;
+    }
+
+    function cancelVideoOptBatch() {
+        if (!root.videoOptBatchBusy)
+            return;
+        root._videoOptBatchCancelled = true;
+        root.videoOptBatchStage = "Cancelling...";
+        videoOptBatchProc.running = false;
+    }
+
+    function launchSteamLogin() {
+        const username = String(root.loadValue("steamUsername", "") || "").trim();
+        if (!username) {
+            root.weErrorMessage = "Enter your Steam username above before launching SteamCMD login.";
+            return;
+        }
+        root.weErrorMessage = "";
+        root.weStatusMessage = "Opening terminal with official SteamCMD login...";
+        root._weLoginPayload = {
+            action: "steam_launch_login",
+            username: username
+        };
+        weLoginProc.running = false;
+        weLoginProc.running = true;
+    }
+
+    function copyToClipboard(text, label) {
+        const value = String(text || "");
+        if (!value)
+            return;
+        Quickshell.execDetached(["dms", "cl", "copy", "--", value]);
+        if (typeof ToastService !== "undefined" && typeof ToastService.showInfo === "function") {
+            ToastService.showInfo("Copied to clipboard", label || value);
+        }
+    }
+
+    function openExternalUrl(url) {
+        const value = String(url || "").trim();
+        if (!value.startsWith("https://"))
+            return;
+        Qt.openUrlExternally(value);
+    }
+
     Component.onCompleted: statusInitTimer.restart()
+
+    Component.onDestruction: {
+        root._videoOptStatusSeq += 1;
+        root._videoOptStatusRestartPending = false;
+        root._videoOptBatchCancelled = true;
+        root._weInstallCancelled = true;
+        if (videoOptStatusProc.running)
+            videoOptStatusProc.running = false;
+        if (videoOptBatchProc.running)
+            videoOptBatchProc.running = false;
+        if (weInstallProc.running)
+            weInstallProc.running = false;
+        if (weStatusProc.running)
+            weStatusProc.running = false;
+    }
 
     Item {
         visible: false
@@ -370,7 +672,12 @@ PluginSettings {
             id: statusInitTimer
             interval: 120
             repeat: false
-            onTriggered: root.refreshStatus()
+            onTriggered: {
+                root.refreshStatus();
+                if (root.loadValue("weEnabled", false)) {
+                    root.refreshWeStatus();
+                }
+            }
         }
 
         LazyLoader {
@@ -415,6 +722,9 @@ PluginSettings {
                             root.cachedEntries = data.cache.cached_entries || 0;
                             root.cacheBytes = data.cache.cache_bytes || 0;
                             root.folderImages = data.cache.folder_images !== undefined ? data.cache.folder_images : -1;
+                            root.folderCached = data.cache.folder_cached !== undefined ? data.cache.folder_cached : -1;
+                            root.folderPending = data.cache.folder_pending !== undefined ? data.cache.folder_pending : -1;
+                            root.folderExists = data.cache.folder_exists !== undefined ? !!data.cache.folder_exists : true;
                         }
                     } catch (e) {
                         root.packError = "Failed to inspect draw-prep status";
@@ -476,13 +786,20 @@ PluginSettings {
                         if (msg.event === "progress") {
                             const frac = msg.total > 0 ? ((msg.index - 1) + (msg.progress || 0.0)) / msg.total : (msg.progress || 0.0);
                             root.workProgress = Math.max(0.0, Math.min(1.0, frac));
-                            const prefix = msg.total > 0 ? (msg.index + "/" + msg.total + " — ") : "";
+                            const skippedNote = msg.skipped_cached > 0 ? (" (" + msg.skipped_cached + " cached skipped)") : "";
+                            const prefix = msg.total > 0 ? (msg.index + "/" + msg.total + skippedNote + " — ") : "";
                             const name = msg.input ? (root.baseName(msg.input) + ": ") : "";
                             root.workStageText = prefix + name + (msg.stage || "");
                         } else if (msg.event === "result") {
                             root.workProgress = 1.0;
                             if (msg.total !== undefined) {
-                                root.workStageText = "Done: " + msg.processed + " prepared, " + msg.cached + " cached, " + msg.failed + " failed";
+                                if (msg.total === 0) {
+                                    root.workStageText = "No supported images found in " + root.resolvedFolder();
+                                } else if (msg.processed === 0 && msg.failed === 0 && msg.cached > 0) {
+                                    root.workStageText = "Up to date: all " + msg.cached + " image(s) already cached";
+                                } else {
+                                    root.workStageText = "Done: " + msg.processed + " new prepared, " + msg.cached + " cached skipped, " + msg.failed + " failed";
+                                }
                             } else {
                                 root.workStageText = msg.cached ? "Already cached" : ("Prepared (" + msg.backend + ", " + (msg.meta ? msg.meta.stroke_count : 0) + " strokes)");
                             }
@@ -525,6 +842,316 @@ PluginSettings {
             }
 
             onExited: root.refreshStatus()
+        }
+
+        Process {
+            id: weStatusProc
+            command: ["python3", root.downloaderScript]
+            stdinEnabled: true
+
+            onStarted: {
+                if (root._weStatusPayload) {
+                    write(JSON.stringify(root._weStatusPayload) + "\n");
+                }
+            }
+
+            stdout: StdioCollector {
+                onStreamFinished: {
+                    const lines = text.trim().split("\n").filter(l => l.trim() !== "");
+                    if (lines.length === 0) return;
+                    try {
+                        const data = JSON.parse(lines[lines.length - 1]);
+                        if (data.type === "steam_status") {
+                            root.weSteamcmdReady = !!data.steamcmd_ready;
+                            root.weSteamcmdPath = String(data.steamcmd_path || "");
+                            root.weSteamRunning = !!data.steam_client_running;
+                            root.wePaperReady = !!data.skwd_paper_ready;
+                            root.wePaperPath = String(data.skwd_paper_path || "");
+                            root.weLocalTotal = Number(data.local_total) || 0;
+                            root.weLocalVideos = Number(data.local_videos) || 0;
+                            root.weLocalScenes = Number(data.local_scenes) || 0;
+                        } else if (data.type === "error") {
+                            root.weErrorMessage = String(data.message || "Failed to check Wallpaper Engine status");
+                        }
+                    } catch (e) {
+                        root.weErrorMessage = "Failed to parse Wallpaper Engine status";
+                    }
+                }
+            }
+        }
+
+        Process {
+            id: weInstallProc
+            command: ["python3", root.downloaderScript]
+            stdinEnabled: true
+
+            onStarted: {
+                if (root.weInstallBusy) {
+                    write(JSON.stringify({ action: "steam_install_steamcmd" }) + "\n");
+                }
+            }
+
+            stdout: SplitParser {
+                splitMarker: "\n"
+                onRead: line => {
+                    if (root._videoOptBatchCancelled)
+                        return;
+                    const trimmed = String(line || "").trim();
+                    if (!trimmed) return;
+                    try {
+                        const evt = JSON.parse(trimmed);
+                        if (evt.type === "progress") {
+                            root.weInstallProgress = Math.max(0.0, Math.min(1.0, Number(evt.percent) || 0));
+                            root.weStatusMessage = String(evt.stage || "Installing official SteamCMD...");
+                        } else if (evt.type === "done") {
+                            root._weInstallDone = true;
+                            root.weErrorMessage = "";
+                            root.weStatusMessage = "Official SteamCMD installed at " + String(evt.steamcmd_path || "");
+                        } else if (evt.type === "error") {
+                            root.weErrorMessage = String(evt.message || "SteamCMD installation failed");
+                            root.weStatusMessage = "";
+                        }
+                    } catch (e) {
+                    }
+                }
+            }
+
+            stderr: StdioCollector {
+                id: weInstallStderr
+            }
+
+            onExited: exitCode => {
+                const cancelled = root._weInstallCancelled;
+                const doneOk = root._weInstallDone;
+                root.weInstallBusy = false;
+                root.weInstallProgress = 0.0;
+                if (!cancelled && !doneOk && exitCode !== 0 && root.weErrorMessage === "") {
+                    const err = (weInstallStderr.text || "").trim();
+                    root.weErrorMessage = err !== "" ? err : ("SteamCMD installation failed (exit " + exitCode + ")");
+                }
+                root.refreshWeStatus();
+            }
+        }
+
+        Process {
+            id: videoOptStatusProc
+            command: ["python3", root.downloaderScript]
+            stdinEnabled: true
+
+            onStarted: {
+                if (root._videoOptStatusPayload) {
+                    write(JSON.stringify(root._videoOptStatusPayload) + "\n");
+                }
+            }
+
+            stdout: StdioCollector {
+                onStreamFinished: {
+                    if (root._videoOptStatusActiveSeq === 0
+                        || root._videoOptStatusActiveSeq !== root._videoOptStatusSeq
+                        || root._videoOptScannedDir !== root.resolvedDownloadDir())
+                        return;
+                    const lines = text.trim().split("\n").filter(l => l.trim() !== "");
+                    if (lines.length === 0)
+                        return;
+                    try {
+                        const data = JSON.parse(lines[lines.length - 1]);
+                        if (data.type === "video_opt_status") {
+                            root.videoOptStatusLoaded = true;
+                            root.videoOptFfmpegReady = !!data.ffmpeg_ready;
+                            root.videoOptFfprobeReady = !!data.ffprobe_ready;
+                            const enc = data.encoder || {};
+                            root.videoOptEncoderName = String(enc.name || "");
+                            root.videoOptEncoderHardware = !!enc.hardware;
+                            root.videoOptEncoderLabel = String(enc.label || "Unavailable");
+                            root.videoOptTotalVideos = Number(data.total_videos) || 0;
+                            root.videoOptNeedsCount = Number(data.needs_optimization) || 0;
+                            root.videoOptTotalBytes = Number(data.total_bytes) || 0;
+                            root.videoOptError = "";
+                        } else if (data.type === "error") {
+                            root.videoOptError = String(data.message || "Failed to inspect video library");
+                        }
+                    } catch (e) {
+                        root.videoOptError = "Failed to parse video optimization status";
+                    }
+                }
+            }
+
+            stderr: StdioCollector {
+                id: videoOptStatusStderr
+            }
+
+            onExited: exitCode => {
+                const isCurrent = root._videoOptStatusActiveSeq !== 0
+                    && root._videoOptStatusActiveSeq === root._videoOptStatusSeq;
+                if (root._videoOptStatusRestartPending) {
+                    Qt.callLater(root._launchVideoOptStatusProc);
+                    return;
+                }
+                if (!videoOptStatusProc.running)
+                    root.videoOptStatusLoading = false;
+                if (isCurrent && exitCode !== 0 && root.videoOptError === "") {
+                    const err = (videoOptStatusStderr.text || "").trim();
+                    root.videoOptError = err !== "" ? err : ("Video status check failed (exit " + exitCode + ")");
+                }
+            }
+        }
+
+        Process {
+            id: videoOptBatchProc
+            command: ["python3", root.downloaderScript]
+            stdinEnabled: true
+
+            onStarted: {
+                if (root._videoOptBatchPayload) {
+                    write(JSON.stringify(root._videoOptBatchPayload) + "\n");
+                }
+            }
+
+            stdout: SplitParser {
+                splitMarker: "\n"
+                onRead: line => {
+                    if (root._videoOptBatchCancelled)
+                        return;
+                    const trimmed = String(line || "").trim();
+                    if (!trimmed)
+                        return;
+                    try {
+                        const evt = JSON.parse(trimmed);
+                        if (evt.type === "progress") {
+                            root.videoOptBatchProgress = Math.max(0.0, Math.min(1.0, Number(evt.percent) || 0));
+                            root.videoOptBatchStage = String(evt.stage || "Optimizing videos...");
+                        } else if (evt.type === "video_opt_batch_done") {
+                            root._videoOptBatchDone = true;
+                            const opt = Number(evt.optimized) || 0;
+                            const skipped = Number(evt.skipped) || 0;
+                            const failed = Number(evt.failed) || 0;
+                            const before = Number(evt.bytes_before) || 0;
+                            const after = Number(evt.bytes_after) || 0;
+                            const delta = before - after;
+                            const savedStr = delta > 0
+                                ? (" · saved " + root.formatSize(delta))
+                                : (delta < 0 ? (" · +" + root.formatSize(-delta)) : "");
+                            root.videoOptBatchSummary = "Optimized: " + opt
+                                + " · Skipped: " + skipped
+                                + " · Failed: " + failed
+                                + savedStr;
+                            const warnings = Array.isArray(evt.warnings) ? evt.warnings : [];
+                            if (warnings.length > 0) {
+                                root.videoOptBatchError = warnings[0]
+                                    + (warnings.length > 1 ? (" (+" + (warnings.length - 1) + " more)") : "");
+                            } else {
+                                root.videoOptBatchError = "";
+                            }
+                        } else if (evt.type === "error") {
+                            root.videoOptBatchError = String(evt.message || "Batch optimization failed");
+                        }
+                    } catch (e) {
+                    }
+                }
+            }
+
+            stderr: StdioCollector {
+                id: videoOptBatchStderr
+            }
+
+            onExited: exitCode => {
+                const cancelled = root._videoOptBatchCancelled;
+                const doneOk = root._videoOptBatchDone;
+                root.videoOptBatchBusy = false;
+                root.videoOptBatchProgress = 0.0;
+                root.videoOptBatchStage = cancelled ? "Cancelled" : "";
+                if (!cancelled && !doneOk && exitCode !== 0 && root.videoOptBatchError === "") {
+                    const err = (videoOptBatchStderr.text || "").trim();
+                    root.videoOptBatchError = err !== "" ? err : ("Batch optimization failed (exit " + exitCode + ")");
+                }
+                if (videoOptSection.expanded) {
+                    root.refreshVideoOptStatus();
+                } else {
+                    root.videoOptStatusLoaded = false;
+                }
+            }
+        }
+
+        Process {
+            id: weStopProc
+            command: ["python3", root.downloaderScript]
+            stdinEnabled: true
+
+            onStarted: {
+                write(JSON.stringify({ action: "we_control", command: "stop", output: "" }) + "\n");
+            }
+
+            stdout: StdioCollector {
+                onStreamFinished: {
+                    const lines = text.trim().split("\n").filter(l => l.trim() !== "");
+                    if (lines.length === 0) return;
+                    try {
+                        const data = JSON.parse(lines[lines.length - 1]);
+                        if (data.type === "done") {
+                            root.weErrorMessage = "";
+                            root.weStatusMessage = data.stopped ? "Stopped active Wallpaper Engine scenes." : "No active scenes were running.";
+                        } else if (data.type === "error") {
+                            root.weErrorMessage = String(data.message || "Failed to stop active scenes");
+                        }
+                    } catch (e) {
+                        root.weErrorMessage = "Failed to stop active scenes";
+                    }
+                }
+            }
+
+            stderr: StdioCollector {
+                id: weStopStderr
+            }
+
+            onExited: exitCode => {
+                if (exitCode !== 0 && root.weErrorMessage === "") {
+                    const err = (weStopStderr.text || "").trim();
+                    root.weErrorMessage = err !== "" ? err : ("Failed to stop active scenes (exit " + exitCode + ")");
+                }
+            }
+        }
+
+        Process {
+            id: weLoginProc
+            command: ["python3", root.downloaderScript]
+            stdinEnabled: true
+
+            onStarted: {
+                if (root._weLoginPayload) {
+                    write(JSON.stringify(root._weLoginPayload) + "\n");
+                }
+            }
+
+            stdout: StdioCollector {
+                onStreamFinished: {
+                    const lines = text.trim().split("\n").filter(l => l.trim() !== "");
+                    if (lines.length === 0) return;
+                    try {
+                        const data = JSON.parse(lines[lines.length - 1]);
+                        if (data.type === "done") {
+                            root.weErrorMessage = "";
+                            root.weStatusMessage = "Opened " + String(data.terminal || "terminal") + ". Complete official Steam Guard login there, then close it.";
+                        } else if (data.type === "error") {
+                            root.weErrorMessage = String(data.message || "Failed to launch terminal");
+                            root.weStatusMessage = "";
+                        }
+                    } catch (e) {
+                        root.weErrorMessage = "Failed to launch SteamCMD login terminal";
+                    }
+                }
+            }
+
+            stderr: StdioCollector {
+                id: weLoginStderr
+            }
+
+            onExited: exitCode => {
+                if (exitCode !== 0 && root.weErrorMessage === "") {
+                    const err = (weLoginStderr.text || "").trim();
+                    root.weErrorMessage = err !== "" ? err : ("Failed to launch SteamCMD login terminal (exit " + exitCode + ")");
+                    root.weStatusMessage = "";
+                }
+            }
         }
     }
 
@@ -661,7 +1288,7 @@ PluginSettings {
                 }
 
                 DCommon.DButton {
-                    text: "All (37)"
+                    text: "All (" + root.effectCatalog.length + ")"
                     iconName: "select_all"
                     variant: "tonal"
                     onClicked: root.saveSelectedEffects(root.validEffectIds())
@@ -700,7 +1327,7 @@ PluginSettings {
     StyledText {
         visible: CompositorService.isNiri
         width: parent.width
-        text: "Niri Overview backdrop requires a layer-rule for namespace \"^dms:wallpaper-transition$\" with place-within-backdrop true in ~/.config/niri/config.kdl."
+        text: "Niri Overview backdrop uses a layer-rule for namespace \"^dms:wallpaper-transition$\" with place-within-backdrop true in ~/.config/niri/config.kdl. When Wallpaper Engine is enabled on Background, transitions use \"dms:wallpaper-transition-stage\" above the backdrop so skwd-paper scenes preload underneath without covering desktop widgets."
         font.pixelSize: Theme.fontSizeSmall
         color: Theme.surfaceVariantText
         wrapMode: Text.WordWrap
@@ -781,12 +1408,21 @@ PluginSettings {
         border.color: Theme.outlineMedium
 
         function loadValue() {
-            for (let i = 0; i < bodyCol.children.length; i++) {
-                const child = bodyCol.children[i];
-                if (child && typeof child.loadValue === "function") {
-                    child.loadValue();
+            function loadTree(node) {
+                if (!node || !node.children)
+                    return;
+                for (let i = 0; i < node.children.length; i++) {
+                    const child = node.children[i];
+                    if (!child)
+                        continue;
+                    if (typeof child.loadValue === "function") {
+                        child.loadValue();
+                    } else if (child.children && child.children.length > 0) {
+                        loadTree(child);
+                    }
                 }
             }
+            loadTree(bodyCol);
         }
 
         MouseArea {
@@ -1597,10 +2233,13 @@ PluginSettings {
             id: folderSetting
             settingKey: "wallpapersFolder"
             label: "Wallpapers Folder"
-            description: "Directory scanned by Prepare Folder (defaults to current wallpaper directory when empty)."
+            description: "Directory scanned by Prepare Folder (falls back to Download Folder or active wallpaper directory when empty)."
             placeholder: "~/Pictures/Wallpapers"
             defaultValue: ""
-            onValueChanged: root.refreshStatus()
+            onValueChanged: {
+                root.refreshStatus();
+                root.invalidateVideoOptStatus();
+            }
         }
 
         Rectangle {
@@ -1619,14 +2258,51 @@ PluginSettings {
                 anchors.margins: Theme.spacingM
                 spacing: Theme.spacingS
 
-                StyledText {
+                Row {
                     width: parent.width
-                    text: "Cache: " + root.cachedEntries + " prepared · " + root.formatSize(root.cacheBytes)
-                          + (root.folderImages >= 0 ? (" · " + root.folderImages + " images in folder") : "")
-                    font.pixelSize: Theme.fontSizeSmall
-                    font.weight: Font.Medium
-                    color: Theme.surfaceText
-                    wrapMode: Text.WordWrap
+                    spacing: Theme.spacingS
+
+                    Column {
+                        width: parent.width - refreshCacheBtn.width - Theme.spacingS
+                        spacing: 2
+
+                        StyledText {
+                            width: parent.width
+                            text: {
+                                let line = "Cache: " + root.cachedEntries + " prepared · " + root.formatSize(root.cacheBytes);
+                                if (root.folderImages >= 0) {
+                                    if (!root.folderExists) {
+                                        line = "Folder not found — update Wallpapers Folder above (or leave it empty to auto-detect)";
+                                    } else if (root.folderCached >= 0 && root.folderPending >= 0) {
+                                        line += " · Folder: " + root.folderImages + " images (" + root.folderCached + " cached, " + root.folderPending + " new)";
+                                    } else {
+                                        line += " · " + root.folderImages + " images in folder";
+                                    }
+                                }
+                                return line;
+                            }
+                            font.pixelSize: Theme.fontSizeSmall
+                            font.weight: Font.Medium
+                            color: (root.folderImages >= 0 && !root.folderExists) ? Theme.error : Theme.surfaceText
+                            wrapMode: Text.WordWrap
+                        }
+
+                        StyledText {
+                            width: parent.width
+                            text: "Folder: " + root.resolvedFolder()
+                            font.pixelSize: Theme.fontSizeSmall - 1
+                            color: Theme.surfaceVariantText
+                            elide: Text.ElideMiddle
+                        }
+                    }
+
+                    DCommon.DActionButton {
+                        id: refreshCacheBtn
+                        iconName: "refresh"
+                        tooltipText: "Re-scan folder and cache"
+                        enabled: !root.workBusy && !statusProc.running
+                        onClicked: root.refreshStatus()
+                    }
                 }
 
                 StyledText {
@@ -1683,9 +2359,9 @@ PluginSettings {
                     }
 
                     DCommon.DButton {
-                        text: "Prepare Folder"
+                        text: root.folderPending > 0 ? ("Prepare New (" + root.folderPending + ")") : "Prepare Folder"
                         iconName: "folder_open"
-                        enabled: !root.workBusy && !root.packBusy && root.packReady && root.resolvedFolder() !== ""
+                        enabled: !root.workBusy && !root.packBusy && root.packReady && root.resolvedFolder() !== "" && root.folderExists
                         onClicked: {
                             const dir = root.resolvedFolder();
                             if (!dir) return;
@@ -1724,6 +2400,862 @@ PluginSettings {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    component CopyableCommandRow: Rectangle {
+        id: cmdRow
+
+        required property string label
+        required property string command
+
+        width: parent ? parent.width : 400
+        implicitHeight: cmdInnerRow.implicitHeight + Theme.spacingS * 2
+        radius: Theme.cornerRadius
+        color: Theme.surfaceContainerHigh
+        border.width: 1
+        border.color: Theme.outlineMedium
+
+        Row {
+            id: cmdInnerRow
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.top: parent.top
+            anchors.margins: Theme.spacingS
+            spacing: Theme.spacingS
+
+            Column {
+                width: Math.max(80, parent.width - copyCmdBtn.width - Theme.spacingS)
+                spacing: 2
+
+                StyledText {
+                    width: parent.width
+                    text: cmdRow.label
+                    font.pixelSize: Theme.fontSizeSmall - 1
+                    font.weight: Font.Medium
+                    color: Theme.surfaceVariantText
+                }
+
+                StyledText {
+                    width: parent.width
+                    text: cmdRow.command
+                    font.family: "monospace"
+                    font.pixelSize: Theme.fontSizeSmall
+                    color: Theme.surfaceText
+                    wrapMode: Text.WrapAnywhere
+                }
+            }
+
+            DCommon.DActionButton {
+                id: copyCmdBtn
+                anchors.verticalCenter: parent.verticalCenter
+                iconName: "content_copy"
+                tooltipText: "Copy command"
+                onClicked: root.copyToClipboard(cmdRow.command, cmdRow.label)
+            }
+        }
+    }
+
+    component SecretSetting: Column {
+        id: secretRoot
+
+        required property string settingKey
+        required property string label
+        property string description: ""
+        property string linkUrl: ""
+        property string placeholder: ""
+        property string defaultValue: ""
+        property string value: defaultValue
+        property bool isInitialized: false
+
+        width: parent ? parent.width : 400
+        spacing: Theme.spacingS
+
+        function loadValue() {
+            if (!root.pluginService)
+                return;
+            const loadedValue = root.loadValue(settingKey, defaultValue);
+            if (secretField.inputFocused && isInitialized)
+                return;
+            value = loadedValue;
+            secretField.text = loadedValue;
+            isInitialized = true;
+        }
+
+        function commit() {
+            if (!isInitialized)
+                return;
+            if (secretField.text === value)
+                return;
+            value = secretField.text;
+            root.saveValue(settingKey, value);
+        }
+
+        Component.onCompleted: Qt.callLater(loadValue)
+
+        StyledText {
+            text: secretRoot.label
+            font.pixelSize: Theme.fontSizeMedium
+            font.weight: Theme.fontWeightMedium
+            color: Theme.surfaceText
+        }
+
+        StyledText {
+            width: parent.width
+            visible: secretRoot.description !== ""
+            text: secretRoot.description
+            font.pixelSize: Theme.fontSizeSmall
+            color: Theme.surfaceVariantText
+            wrapMode: Text.WordWrap
+        }
+
+        Flow {
+            width: parent.width
+            spacing: Theme.spacingXS
+            visible: secretRoot.linkUrl !== ""
+
+            DCommon.DButton {
+                text: "Open Key Page"
+                iconName: "open_in_new"
+                variant: "tonal"
+                buttonHeight: 28
+                horizontalPadding: Theme.spacingS
+                onClicked: root.openExternalUrl(secretRoot.linkUrl)
+            }
+
+            DCommon.DButton {
+                text: "Copy Link"
+                iconName: "content_copy"
+                variant: "outlined"
+                buttonHeight: 28
+                horizontalPadding: Theme.spacingS
+                onClicked: root.copyToClipboard(secretRoot.linkUrl, secretRoot.label + " URL")
+            }
+        }
+
+        DCommon.DTextField {
+            id: secretField
+            width: parent.width
+            placeholderText: secretRoot.placeholder
+            echoMode: TextInput.Password
+            showPasswordToggle: true
+            onEditingFinished: secretRoot.commit()
+            onFocusStateChanged: hasFocus => {
+                if (!hasFocus)
+                    secretRoot.commit();
+            }
+        }
+    }
+
+    CollapsibleSection {
+        title: "Wallpaper Downloader"
+        subtitle: "Browse and download images & MP4 videos (Wallhaven, Bing, Unsplash, Pexels, Pixabay)"
+        iconName: "cloud_download"
+        expanded: false
+
+        StyledText {
+            width: parent.width
+            text: "Open from DankDash / Dank Island Wallpapers (download button or Ctrl+D), from the button below, or via: dms ipc call skwdDownloader toggle"
+            font.pixelSize: Theme.fontSizeSmall
+            color: Theme.surfaceVariantText
+            wrapMode: Text.WordWrap
+        }
+
+        DCommon.DButton {
+            text: "Open Wallpaper Downloader"
+            iconName: "download"
+            variant: "filled"
+            onClicked: root.saveValue("downloaderOpenNonce", Date.now())
+        }
+
+        StringSetting {
+            id: downloadFolderSetting
+            settingKey: "downloadFolder"
+            label: "Download Folder"
+            description: "Where downloaded images and videos are saved (defaults to Wallpapers Folder when empty)."
+            placeholder: "~/Pictures/Wallpapers"
+            defaultValue: ""
+            onValueChanged: {
+                root.refreshStatus();
+                root.invalidateVideoOptStatus();
+            }
+        }
+
+        SelectionSetting {
+            settingKey: "bingMarket"
+            label: "Bing Daily Region"
+            description: "Market code used for Bing Daily 4K wallpapers."
+            defaultValue: "en-US"
+            options: [
+                { label: "English (US)", value: "en-US" },
+                { label: "Spanish (Spain)", value: "es-ES" },
+                { label: "Spanish (Mexico)", value: "es-MX" },
+                { label: "Japanese (Japan)", value: "ja-JP" },
+                { label: "German (Germany)", value: "de-DE" },
+                { label: "French (France)", value: "fr-FR" },
+                { label: "English (UK)", value: "en-GB" },
+                { label: "Chinese (China)", value: "zh-CN" }
+            ]
+        }
+
+        SecretSetting {
+            settingKey: "wallhavenApiKey"
+            label: "Wallhaven API Key (optional)"
+            description: "Needed only for NSFW results and private collections (wallhaven.cc/settings/account)."
+            linkUrl: "https://wallhaven.cc/settings/account"
+            placeholder: "Optional API key"
+            defaultValue: ""
+        }
+
+        StringSetting {
+            settingKey: "wallhavenUsername"
+            label: "Wallhaven Username (optional)"
+            description: "Loads your Wallhaven collections as filter chips in the downloader."
+            placeholder: "Optional username"
+            defaultValue: ""
+        }
+
+        SecretSetting {
+            settingKey: "unsplashApiKey"
+            label: "Unsplash Access Key"
+            description: "Free developer key from unsplash.com/developers."
+            linkUrl: "https://unsplash.com/developers"
+            placeholder: "Access key"
+            defaultValue: ""
+        }
+
+        SecretSetting {
+            settingKey: "pexelsApiKey"
+            label: "Pexels API Key"
+            description: "Free key from pexels.com/api (unlocks both Pexels Photos and Pexels Videos)."
+            linkUrl: "https://www.pexels.com/api/"
+            placeholder: "API key"
+            defaultValue: ""
+        }
+
+        SecretSetting {
+            settingKey: "pixabayApiKey"
+            label: "Pixabay API Key"
+            description: "Free key from pixabay.com/api/docs (unlocks Pixabay Videos)."
+            linkUrl: "https://pixabay.com/api/docs/"
+            placeholder: "API key"
+            defaultValue: ""
+        }
+    }
+
+    CollapsibleSection {
+        id: videoOptSection
+        title: "Video Optimization"
+        subtitle: "Cap video wallpaper resolution and FPS to reduce CPU, RAM, and GPU usage"
+        iconName: "tune"
+        expanded: false
+
+        onExpandedChanged: {
+            if (expanded && !root.videoOptStatusLoading
+                && (!root.videoOptStatusLoaded || root._videoOptScannedDir !== root.resolvedDownloadDir())) {
+                root.refreshVideoOptStatus();
+            }
+        }
+
+        Rectangle {
+            width: parent.width
+            implicitHeight: warningCol.implicitHeight + Theme.spacingM * 2
+            radius: Theme.cornerRadius
+            color: Qt.rgba(Theme.warning.r, Theme.warning.g, Theme.warning.b, 0.12)
+            border.width: 1
+            border.color: Qt.rgba(Theme.warning.r, Theme.warning.g, Theme.warning.b, 0.45)
+
+            Column {
+                id: warningCol
+                anchors {
+                    left: parent.left
+                    right: parent.right
+                    top: parent.top
+                    margins: Theme.spacingM
+                }
+                spacing: Theme.spacingXS
+
+                Row {
+                    width: parent.width
+                    spacing: Theme.spacingS
+
+                    DCommon.DIcon {
+                        name: "warning"
+                        size: 18
+                        color: Theme.warning
+                        anchors.verticalCenter: parent.verticalCenter
+                    }
+
+                    StyledText {
+                        text: "Before Enabling Video Optimization"
+                        font.pixelSize: Theme.fontSizeMedium
+                        font.weight: Font.DemiBold
+                        color: Theme.surfaceText
+                        anchors.verticalCenter: parent.verticalCenter
+                    }
+                }
+
+                StyledText {
+                    width: parent.width
+                    text: "• What happens: Videos exceeding the selected resolution, FPS, or bitrate limit are re-encoded to H.264 MP4 (yuv420p) to lower CPU, RAM, and VRAM load during DMS playback."
+                    font.pixelSize: Theme.fontSizeSmall
+                    color: Theme.surfaceText
+                    wrapMode: Text.WordWrap
+                }
+
+                StyledText {
+                    width: parent.width
+                    text: "• Time & resource notice: Optimization runs right after each download and takes extra time (typically a few seconds on GPU hardware encoding, or 15–60+ seconds on CPU for 4K videos) with a temporary GPU/CPU spike."
+                    font.pixelSize: Theme.fontSizeSmall
+                    color: Theme.surfaceText
+                    wrapMode: Text.WordWrap
+                }
+
+                StyledText {
+                    width: parent.width
+                    text: "• Auto-apply & file safety: Leaving this enabled automatically optimizes all future video downloads (Pexels Videos, Pixabay Videos, and Wallpaper Engine Videos). Original Steam Workshop files are never modified."
+                    font.pixelSize: Theme.fontSizeSmall
+                    color: Theme.surfaceText
+                    wrapMode: Text.WordWrap
+                }
+            }
+        }
+
+        ToggleSetting {
+            id: videoOptimizeEnabledSetting
+            settingKey: "videoOptimizeEnabled"
+            label: "Auto-optimize downloaded videos"
+            description: "Automatically transcode future video downloads and Steam Workshop video preparations that exceed the limits below."
+            defaultValue: false
+        }
+
+        SelectionSetting {
+            id: videoMaxResolutionSetting
+            settingKey: "videoMaxResolution"
+            label: "Max Resolution"
+            description: "Orientation-aware cap (never upscales). Also enforces bitrate ceilings (720p: 8 Mbps, 1080p: 15 Mbps, 1440p/Original: 25 Mbps)."
+            defaultValue: "1080p"
+            options: [
+                { label: "720p (1280×720)", value: "720p" },
+                { label: "1080p (Recommended)", value: "1080p" },
+                { label: "1440p (2560×1440)", value: "1440p" },
+                { label: "Original", value: "original" }
+            ]
+            onValueChanged: {
+                if (videoOptSection.expanded) {
+                    root.refreshVideoOptStatus();
+                }
+            }
+        }
+
+        SelectionSetting {
+            id: videoMaxFpsSetting
+            settingKey: "videoMaxFps"
+            label: "Max Frame Rate (FPS)"
+            description: "Lower FPS cuts GPU/CPU frame uploads proportionally (never upsamples)."
+            defaultValue: "30"
+            options: [
+                { label: "24 FPS", value: "24" },
+                { label: "30 FPS (Recommended)", value: "30" },
+                { label: "60 FPS", value: "60" },
+                { label: "Original (No cap)", value: "0" }
+            ]
+            onValueChanged: {
+                if (videoOptSection.expanded) {
+                    root.refreshVideoOptStatus();
+                }
+            }
+        }
+
+        SelectionSetting {
+            id: videoEncoderModeSetting
+            settingKey: "videoEncoderMode"
+            label: "Video Encoder"
+            description: "Auto tries NVIDIA NVENC, then Intel/AMD VAAPI, then CPU libx264."
+            defaultValue: "auto"
+            options: [
+                { label: "Auto (Hardware GPU)", value: "auto" },
+                { label: "NVIDIA NVENC", value: "nvenc" },
+                { label: "Intel/AMD VAAPI", value: "vaapi" },
+                { label: "CPU (libx264)", value: "cpu" }
+            ]
+            onValueChanged: {
+                if (videoOptSection.expanded) {
+                    root.refreshVideoOptStatus();
+                }
+            }
+        }
+
+        ToggleSetting {
+            id: videoStripAudioSetting
+            settingKey: "videoStripAudio"
+            label: "Remove audio track"
+            description: "Strips unused audio when a video is re-encoded (DMS video wallpapers are muted). Does not re-encode already-optimal files."
+            defaultValue: true
+        }
+
+        Rectangle {
+            width: parent.width
+            implicitHeight: videoOptStatusCol.implicitHeight + Theme.spacingM * 2
+            radius: Theme.cornerRadius
+            color: Theme.cardSurface
+            border.width: 1
+            border.color: Theme.outlineMedium
+
+            Column {
+                id: videoOptStatusCol
+                anchors {
+                    left: parent.left
+                    right: parent.right
+                    top: parent.top
+                    margins: Theme.spacingM
+                }
+                spacing: Theme.spacingS
+
+                Row {
+                    width: parent.width
+                    spacing: Theme.spacingS
+
+                    Column {
+                        width: parent.width - refreshVideoOptBtn.width - Theme.spacingS
+                        spacing: 2
+
+                        StyledText {
+                            width: parent.width
+                            text: {
+                                if (root.videoOptStatusLoading)
+                                    return "Checking ffmpeg, GPU encoder, and video library...";
+                                if (!root.videoOptStatusLoaded)
+                                    return "Expand or click refresh to inspect encoder and library.";
+                                if (!root.videoOptFfmpegReady || !root.videoOptFfprobeReady)
+                                    return "ffmpeg / ffprobe not found — install ffmpeg to enable optimization.";
+                                if (root.videoOptEncoderName === "")
+                                    return "Selected encoder (" + (videoEncoderModeSetting.value || "auto")
+                                        + ") is unavailable on this system — switch Video Encoder to Auto or CPU.";
+                                const kind = root.videoOptEncoderHardware ? "hardware" : "software";
+                                const capRes = videoMaxResolutionSetting.value === "original"
+                                    ? "Original"
+                                    : (videoMaxResolutionSetting.value || "1080p");
+                                const capFps = videoMaxFpsSetting.value === "0"
+                                    ? "Original FPS"
+                                    : ((videoMaxFpsSetting.value || "30") + " FPS");
+                                return "Encoder: " + root.videoOptEncoderLabel + " (" + kind + ") · "
+                                    + root.videoOptNeedsCount + " of " + root.videoOptTotalVideos
+                                    + " videos exceed " + capRes + " / " + capFps;
+                            }
+                            font.pixelSize: Theme.fontSizeSmall
+                            font.weight: Font.Medium
+                            color: (!root.videoOptStatusLoaded || root.videoOptStatusLoading || (root.videoOptFfmpegReady && root.videoOptFfprobeReady && root.videoOptEncoderName !== ""))
+                                ? Theme.surfaceText
+                                : Theme.error
+                            wrapMode: Text.WordWrap
+                        }
+
+                        StyledText {
+                            width: parent.width
+                            visible: root.videoOptStatusLoaded && !root.videoOptStatusLoading
+                            text: "Folder: " + root.resolvedVideoOptDir
+                                + (root.videoOptTotalBytes > 0 ? (" · Library size: " + root.formatSize(root.videoOptTotalBytes)) : "")
+                            font.pixelSize: Theme.fontSizeSmall - 1
+                            color: Theme.surfaceVariantText
+                            elide: Text.ElideMiddle
+                        }
+                    }
+
+                    DCommon.DActionButton {
+                        id: refreshVideoOptBtn
+                        iconName: "refresh"
+                        tooltipText: "Re-scan encoder & video library"
+                        enabled: !root.videoOptStatusLoading && !root.videoOptBatchBusy
+                        onClicked: root.refreshVideoOptStatus()
+                    }
+                }
+
+                Column {
+                    width: parent.width
+                    visible: root.videoOptStatusLoaded && (!root.videoOptFfmpegReady || !root.videoOptFfprobeReady)
+                    spacing: Theme.spacingXS
+
+                    CopyableCommandRow {
+                        label: "Fedora / Nobara"
+                        command: "sudo dnf install ffmpeg"
+                    }
+
+                    CopyableCommandRow {
+                        label: "Arch Linux"
+                        command: "sudo pacman -S ffmpeg"
+                    }
+                }
+
+                DCommon.M3WaveProgress {
+                    width: parent.width
+                    height: Theme.spacingM
+                    visible: root.videoOptBatchBusy
+                    value: root.videoOptBatchProgress
+                    isPlaying: root.videoOptBatchBusy
+                }
+
+                StyledText {
+                    width: parent.width
+                    visible: root.videoOptBatchStage !== ""
+                    text: root.videoOptBatchStage
+                    font.pixelSize: Theme.fontSizeSmall
+                    color: Theme.primary
+                    wrapMode: Text.WordWrap
+                }
+
+                StyledText {
+                    width: parent.width
+                    visible: root.videoOptBatchSummary !== ""
+                    text: root.videoOptBatchSummary
+                    font.pixelSize: Theme.fontSizeSmall
+                    color: Theme.surfaceText
+                    wrapMode: Text.WordWrap
+                }
+
+                StyledText {
+                    width: parent.width
+                    visible: root.videoOptBatchError !== ""
+                    text: root.videoOptBatchError
+                    font.pixelSize: Theme.fontSizeSmall
+                    color: Theme.error
+                    wrapMode: Text.WordWrap
+                }
+
+                StyledText {
+                    width: parent.width
+                    visible: root.videoOptError !== "" && root.videoOptError !== root.videoOptBatchError
+                    text: root.videoOptError
+                    font.pixelSize: Theme.fontSizeSmall
+                    color: Theme.error
+                    wrapMode: Text.WordWrap
+                }
+
+                Row {
+                    spacing: Theme.spacingS
+
+                    DCommon.DButton {
+                        text: "Optimize Existing Videos"
+                        iconName: "auto_fix_high"
+                        variant: "tonal"
+                        enabled: !root.videoOptBatchBusy
+                            && !root.videoOptStatusLoading
+                            && root.videoOptStatusLoaded
+                            && root.videoOptFfmpegReady
+                            && root.videoOptFfprobeReady
+                            && root.videoOptEncoderName !== ""
+                            && root.videoOptNeedsCount > 0
+                        onClicked: root.startVideoOptBatch()
+                    }
+
+                    DCommon.DButton {
+                        text: "Cancel"
+                        iconName: "close"
+                        danger: true
+                        visible: root.videoOptBatchBusy
+                        onClicked: root.cancelVideoOptBatch()
+                    }
+                }
+            }
+        }
+    }
+
+    CollapsibleSection {
+        title: "Wallpaper Engine (Optional)"
+        subtitle: "Steam Workshop tab, official SteamCMD downloader & skwd-paper Scene playback"
+        iconName: "sports_esports"
+        expanded: false
+
+        ToggleSetting {
+            id: weEnabledSetting
+            settingKey: "weEnabled"
+            label: "Enable Wallpaper Engine & Steam Workshop"
+            description: "Adds the Steam Workshop tab to Wallpaper Downloader and enables hybrid per-monitor playback (Videos play natively in DMS; Scenes use optional skwd-paper)."
+            defaultValue: false
+            onValueChanged: {
+                if (value) {
+                    root.refreshWeStatus();
+                }
+            }
+        }
+
+        Column {
+            width: parent.width
+            spacing: Theme.spacingM
+            visible: weEnabledSetting.value
+
+            Rectangle {
+                width: parent.width
+                implicitHeight: weStatusCardCol.implicitHeight + Theme.spacingM * 2
+                radius: Theme.cornerRadius
+                color: Theme.cardSurface
+                border.width: 1
+                border.color: Theme.outlineMedium
+
+                Column {
+                    id: weStatusCardCol
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.top: parent.top
+                    anchors.margins: Theme.spacingM
+                    spacing: Theme.spacingS
+
+                    StyledText {
+                        width: parent.width
+                        text: root.weSteamcmdReady
+                              ? ("SteamCMD (Official Valve CLI): Ready (" + root.weSteamcmdPath + ")")
+                              : "SteamCMD (Official Valve CLI): Not installed"
+                        font.pixelSize: Theme.fontSizeSmall
+                        font.weight: Font.Medium
+                        color: root.weSteamcmdReady ? Theme.surfaceText : Theme.surfaceVariantText
+                        wrapMode: Text.WordWrap
+                    }
+
+                    StyledText {
+                        width: parent.width
+                        text: "Uses Valve's official SteamCMD (developer.valvesoftware.com/wiki/SteamCMD, downloaded from client-update.steamstatic.com) inside an isolated directory (~/.local/share/dms-skwd-transitions/steamcmd_home) so it never touches your desktop Steam client or library folders. This plugin never asks for, reads, or stores your Steam password."
+                        font.pixelSize: Theme.fontSizeSmall
+                        color: Theme.surfaceVariantText
+                        wrapMode: Text.WordWrap
+                    }
+
+                    Flow {
+                        width: parent.width
+                        spacing: Theme.spacingXS
+
+                        DCommon.DButton {
+                            text: "SteamCMD Docs"
+                            iconName: "open_in_new"
+                            variant: "tonal"
+                            buttonHeight: 28
+                            horizontalPadding: Theme.spacingS
+                            onClicked: root.openExternalUrl("https://developer.valvesoftware.com/wiki/SteamCMD")
+                        }
+
+                        DCommon.DButton {
+                            text: "Copy Docs URL"
+                            iconName: "content_copy"
+                            variant: "outlined"
+                            buttonHeight: 28
+                            horizontalPadding: Theme.spacingS
+                            onClicked: root.copyToClipboard("https://developer.valvesoftware.com/wiki/SteamCMD", "SteamCMD Docs URL")
+                        }
+                    }
+
+                    DCommon.M3WaveProgress {
+                        width: parent.width
+                        height: Theme.spacingM
+                        visible: root.weInstallBusy
+                        value: root.weInstallProgress
+                        isPlaying: root.weInstallBusy
+                    }
+
+                    Flow {
+                        width: parent.width
+                        spacing: Theme.spacingS
+
+                        DCommon.DButton {
+                            text: root.weSteamcmdReady ? "Re-verify SteamCMD" : "Download Official SteamCMD"
+                            iconName: root.weSteamcmdReady ? "verified" : "download"
+                            enabled: !root.weInstallBusy
+                            onClicked: {
+                                root.weInstallBusy = true;
+                                root._weInstallDone = false;
+                                root._weInstallCancelled = false;
+                                root.weInstallProgress = 0.0;
+                                root.weErrorMessage = "";
+                                root.weStatusMessage = "Starting official SteamCMD download...";
+                                weInstallProc.running = false;
+                                weInstallProc.running = true;
+                            }
+                        }
+
+                        DCommon.DButton {
+                            text: "Cancel"
+                            iconName: "stop"
+                            variant: "tonal"
+                            danger: true
+                            visible: root.weInstallBusy
+                            onClicked: {
+                                root._weInstallCancelled = true;
+                                weInstallProc.running = false;
+                                root.weInstallBusy = false;
+                                root.weInstallProgress = 0.0;
+                                root.weStatusMessage = "Download cancelled";
+                            }
+                        }
+
+                        DCommon.DButton {
+                            text: "Sign in with SteamCMD"
+                            iconName: "terminal"
+                            variant: "tonal"
+                            enabled: root.weSteamcmdReady && !root.weInstallBusy
+                            onClicked: root.launchSteamLogin()
+                        }
+                    }
+
+                    Rectangle {
+                        width: parent.width
+                        height: 1
+                        color: Theme.outlineMedium
+                    }
+
+                    StyledText {
+                        width: parent.width
+                        text: root.wePaperReady
+                              ? ("skwd-paper Scene Engine: Ready (" + root.wePaperPath + ")")
+                              : "skwd-paper Scene Engine: Not installed (required for Scene wallpapers; Video items play natively in DMS)"
+                        font.pixelSize: Theme.fontSizeSmall
+                        font.weight: Font.Medium
+                        color: root.wePaperReady ? Theme.surfaceText : Theme.error
+                        wrapMode: Text.WordWrap
+                    }
+
+                    Column {
+                        width: parent.width
+                        visible: !root.wePaperReady
+                        spacing: Theme.spacingXS
+
+                        CopyableCommandRow {
+                            label: "Fedora / Nobara (COPR)"
+                            command: "sudo dnf copr enable piixini/skwd-wall-v2 && sudo dnf install skwd-paper"
+                        }
+
+                        CopyableCommandRow {
+                            label: "Arch Linux (AUR)"
+                            command: "yay -S skwd-paper-bin"
+                        }
+                    }
+
+                    StyledText {
+                        width: parent.width
+                        text: "Desktop Steam Client: " + (root.weSteamRunning ? "Running (Auto uses Open in Steam)" : "Not running (Auto uses SteamCMD)")
+                        font.pixelSize: Theme.fontSizeSmall
+                        color: root.weSteamRunning ? Theme.primary : Theme.surfaceVariantText
+                        wrapMode: Text.WordWrap
+                    }
+
+                    StyledText {
+                        width: parent.width
+                        text: "Local Workshop Library: " + root.weLocalTotal + " items ("
+                              + root.weLocalVideos + " videos, " + root.weLocalScenes + " scenes)"
+                        font.pixelSize: Theme.fontSizeSmall
+                        color: Theme.surfaceVariantText
+                        wrapMode: Text.WordWrap
+                    }
+
+                    StyledText {
+                        width: parent.width
+                        visible: root.weStatusMessage !== ""
+                        text: root.weStatusMessage
+                        font.pixelSize: Theme.fontSizeSmall
+                        color: Theme.primary
+                        wrapMode: Text.WordWrap
+                    }
+
+                    StyledText {
+                        width: parent.width
+                        visible: root.weErrorMessage !== ""
+                        text: root.weErrorMessage
+                        font.pixelSize: Theme.fontSizeSmall
+                        color: Theme.error
+                        wrapMode: Text.WordWrap
+                    }
+
+                    Flow {
+                        width: parent.width
+                        spacing: Theme.spacingS
+
+                        DCommon.DButton {
+                            text: "Refresh Status"
+                            iconName: "refresh"
+                            variant: "tonal"
+                            onClicked: root.refreshWeStatus()
+                        }
+
+                        DCommon.DButton {
+                            text: "Stop Active Scenes"
+                            iconName: "stop_circle"
+                            variant: "tonal"
+                            danger: true
+                            enabled: !weStopProc.running
+                            onClicked: {
+                                weStopProc.running = false;
+                                weStopProc.running = true;
+                            }
+                        }
+                    }
+                }
+            }
+
+            SelectionSetting {
+                settingKey: "steamDownloadMode"
+                label: "Download Mode"
+                description: "Auto opens in desktop Steam while it is running (avoiding Valve's Session Replaced disconnect) and uses SteamCMD 1-click download when desktop Steam is closed."
+                defaultValue: "auto"
+                options: [
+                    { label: "Auto (Smart — Steam if open, SteamCMD if closed)", value: "auto" },
+                    { label: "Open in Steam (No Extra Login)", value: "steam-client" },
+                    { label: "SteamCMD (1-Click — disconnects desktop Steam)", value: "steamcmd" }
+                ]
+            }
+
+            SecretSetting {
+                settingKey: "steamApiKey"
+                label: "Steam Web API Key (optional)"
+                description: "Needed for full catalog browsing (free at steamcommunity.com/dev/apikey — enter \"localhost\" as the domain name). Direct Workshop URLs/IDs and Installed (Local) work without a key."
+                linkUrl: "https://steamcommunity.com/dev/apikey"
+                placeholder: "Steam Web API key"
+                defaultValue: ""
+            }
+
+            StringSetting {
+                settingKey: "steamUsername"
+                label: "Steam Username (for SteamCMD)"
+                description: "Used only when launching Valve's official SteamCMD login in your terminal. No password is stored."
+                placeholder: "Your Steam account name"
+                defaultValue: ""
+            }
+
+            StringSetting {
+                settingKey: "steamWorkshopDir"
+                label: "Steam Workshop Directory (optional)"
+                description: "Auto-detects native Steam, Flatpak Steam, and plugin downloads when empty."
+                placeholder: "~/.local/share/Steam/steamapps/workshop/content/431960"
+                defaultValue: ""
+                onValueChanged: {
+                    if (root.loadValue("weEnabled", false)) {
+                        root.refreshWeStatus();
+                    }
+                }
+            }
+
+            SelectionSetting {
+                settingKey: "wePaperLayer"
+                label: "Scene Layer (skwd-paper)"
+                description: "Wayland layer used when displaying Wallpaper Engine Scenes."
+                defaultValue: "background"
+                options: [
+                    { label: "Background (Recommended)", value: "background" },
+                    { label: "Bottom (Fallback if hidden)", value: "bottom" }
+                ]
+            }
+
+            StyledText {
+                visible: CompositorService.isNiri
+                width: parent.width
+                text: "Recommended Niri rule for smooth Scene preloading underneath transitions: layer-rule { match namespace=\"^skwd-paper.*\"; place-within-backdrop true; }"
+                font.pixelSize: Theme.fontSizeSmall
+                color: Theme.surfaceVariantText
+                wrapMode: Text.WordWrap
+            }
+
+            ToggleSetting {
+                settingKey: "weMute"
+                label: "Mute Wallpaper Engine Scenes"
+                description: "Starts skwd-paper Scene wallpapers muted."
+                defaultValue: true
             }
         }
     }
