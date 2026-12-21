@@ -2569,6 +2569,13 @@ PluginSettings {
             onClicked: root.saveValue("downloaderOpenNonce", Date.now())
         }
 
+        ToggleSetting {
+            settingKey: "downloaderDashHook"
+            label: "Integrate in DankDash / Dank Island Wallpapers"
+            description: "Injects Download (Ctrl+D) and Skwd Transitions Settings (Ctrl+S) buttons and shortcuts into DankDash / Dank Island's Wallpapers footer without modifying DMS files."
+            defaultValue: true
+        }
+
         StringSetting {
             id: downloadFolderSetting
             settingKey: "downloadFolder"

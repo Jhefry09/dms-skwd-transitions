@@ -263,6 +263,7 @@ PluginComponent {
     property real lastPreviewNonce: 0.0
     property bool _previewInitialized: false
 
+    property bool downloaderDashHook: pluginData.downloaderDashHook !== undefined ? pluginData.downloaderDashHook : true
     property real downloaderOpenNonce: pluginData.downloaderOpenNonce !== undefined ? pluginData.downloaderOpenNonce : 0.0
     property real lastDownloaderOpenNonce: 0.0
     property bool _downloaderNonceInitialized: false
@@ -2113,6 +2114,32 @@ PluginComponent {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    Loader {
+        id: dashHookLoader
+        active: root.enabled && root.downloaderDashHook
+        source: Qt.resolvedUrl("./DankDashWallpaperHook.qml")
+        onLoaded: {
+            if (item)
+                item.hookEnabled = Qt.binding(() => root.enabled && root.downloaderDashHook);
+        }
+    }
+
+    Connections {
+        target: dashHookLoader.item
+        ignoreUnknownSignals: true
+        function onOpenDownloaderRequested(screenName) {
+            root.openDownloader(screenName);
+        }
+        function onOpenSettingsRequested() {
+            root.openPluginSettings();
+        }
+        function onWallpaperManagerOpened() {
+            if (downloaderModalLoader.active && downloaderModalLoader.item && downloaderModalLoader.item.visible) {
+                downloaderModalLoader.item.hide();
             }
         }
     }
