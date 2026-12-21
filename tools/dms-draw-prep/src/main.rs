@@ -177,6 +177,7 @@ fn run() -> Result<()> {
                 cache_dir: &cache_root,
                 force,
                 batch_pos: None,
+                skipped_cached: 0,
                 options,
             };
             let result = match prepare::run(&models, &job) {
@@ -196,6 +197,9 @@ fn run() -> Result<()> {
                 inputs
             } else {
                 let dir = folder.as_ref().context("--folder or --input is required for batch")?;
+                if !dir.is_dir() {
+                    bail!("folder not found: {}", dir.display());
+                }
                 cache::collect_images(dir)?
             };
             let total = images.len();
@@ -267,7 +271,8 @@ fn run_batch(
             input: img,
             cache_dir: cache_root,
             force,
-            batch_pos: Some((idx + 1 + cached_count, total)),
+            batch_pos: Some((idx + 1, images.len())),
+            skipped_cached: cached_count,
             options,
         };
         let outcome = match prepare::run(&models, &job) {

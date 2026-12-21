@@ -47,6 +47,8 @@ struct ProgressLine<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     total: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    skipped_cached: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     input: Option<String>,
 }
 
@@ -67,16 +69,24 @@ pub struct Job<'a> {
     pub cache_dir: &'a Path,
     pub force: bool,
     pub batch_pos: Option<(usize, usize)>,
+    pub skipped_cached: usize,
     pub options: PrepOptions,
 }
 
-pub fn emit_progress(stage: &str, progress: f32, batch: Option<(usize, usize)>, input: Option<&Path>) {
+pub fn emit_progress(
+    stage: &str,
+    progress: f32,
+    batch: Option<(usize, usize)>,
+    skipped_cached: usize,
+    input: Option<&Path>,
+) {
     let line = ProgressLine {
         event: "progress",
         stage,
         progress,
         index: batch.map(|(i, _)| i),
         total: batch.map(|(_, total)| total),
+        skipped_cached: (skipped_cached > 0).then_some(skipped_cached),
         input: input.map(|p| p.display().to_string()),
     };
     println!("{}", serde_json::to_string(&line).expect("progress json"));
@@ -113,7 +123,7 @@ pub fn run(models: &Models, job: &Job) -> Result<PrepResult> {
     if !job.force
         && let Some(meta) = cache::check_entry(&entry_dir, &sha256)
     {
-        emit_progress("ready", 1.0, job.batch_pos, Some(&source));
+        emit_progress("ready", 1.0, job.batch_pos, job.skipped_cached, Some(&source));
         return Ok(PrepResult {
             event: "result",
             cached: true,
@@ -126,7 +136,7 @@ pub fn run(models: &Models, job: &Job) -> Result<PrepResult> {
         });
     }
 
-    emit_progress("source", 0.05, job.batch_pos, Some(&source));
+    emit_progress("source", 0.05, job.batch_pos, job.skipped_cached, Some(&source));
     let original = image::ImageReader::open(&source)?.with_guessed_format()?.decode()?.into_rgb8();
     let orig_size = [original.width() as usize, original.height() as usize];
     let ink_size = fit(orig_size, INK_SIDE);
@@ -143,7 +153,7 @@ pub fn run(models: &Models, job: &Job) -> Result<PrepResult> {
     };
 
     let strength = models.lineart(&image)?;
-    emit_progress("lineart", 0.28, job.batch_pos, Some(&source));
+    emit_progress("lineart", 0.28, job.batch_pos, job.skipped_cached, Some(&source));
 
     let (farther, subject) = match job.options.profile {
         Profile::Lite => (
@@ -156,7 +166,7 @@ pub fn run(models: &Models, job: &Job) -> Result<PrepResult> {
         ),
         Profile::Full => {
             let farther = models.depth(&image, timing_size)?;
-            emit_progress("depth", 0.49, job.batch_pos, Some(&source));
+            emit_progress("depth", 0.49, job.batch_pos, job.skipped_cached, Some(&source));
 
             let found = Found {
                 faces: models.locate(Locator::Faces, &image, timing_size)?,
@@ -166,7 +176,7 @@ pub fn run(models: &Models, job: &Job) -> Result<PrepResult> {
                 })?,
                 detections: models.subjects(&image, timing_size)?,
             };
-            emit_progress("subjects", 0.64, job.batch_pos, Some(&source));
+            emit_progress("subjects", 0.64, job.batch_pos, job.skipped_cached, Some(&source));
             let subject = subject::find(&found, &farther);
             (farther, subject)
         }
@@ -186,10 +196,10 @@ pub fn run(models: &Models, job: &Job) -> Result<PrepResult> {
             subject_pens: job.options.pens,
         },
     );
-    emit_progress("strokes", 0.82, job.batch_pos, Some(&source));
+    emit_progress("strokes", 0.82, job.batch_pos, job.skipped_cached, Some(&source));
 
     let timing_img = bake::bake_timing(&strokes, &events, timing_size);
-    emit_progress("baking", 0.92, job.batch_pos, Some(&source));
+    emit_progress("baking", 0.92, job.batch_pos, job.skipped_cached, Some(&source));
 
     let focus = [
         (subject.start[0] / timing_size[0] as f32).clamp(0.0, 1.0),
@@ -210,7 +220,7 @@ pub fn run(models: &Models, job: &Job) -> Result<PrepResult> {
         detail: Some(job.options.detail.label().to_owned()),
     };
     bake::write_artifacts(&entry_dir, &native, ink_size, &timing_img, &meta)?;
-    emit_progress("complete", 1.0, job.batch_pos, Some(&source));
+    emit_progress("complete", 1.0, job.batch_pos, job.skipped_cached, Some(&source));
 
     Ok(PrepResult {
         event: "result",

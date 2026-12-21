@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 
 use crate::bake::{DRAWING_FILE, META_FILE, META_VERSION, Meta, TIMING_FILE};
 
-const SUPPORTED_EXTENSIONS: [&str; 7] = ["png", "jpg", "jpeg", "webp", "bmp", "tiff", "tif"];
+const SUPPORTED_EXTENSIONS: [&str; 8] = ["png", "jpg", "jpeg", "webp", "bmp", "gif", "tiff", "tif"];
 
 #[derive(Debug, Serialize)]
 pub struct CheckResult {
@@ -29,7 +29,13 @@ pub struct CacheStats {
     pub cached_entries: usize,
     pub cache_bytes: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub folder_exists: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub folder_images: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub folder_cached: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub folder_pending: Option<usize>,
 }
 
 #[derive(Debug, Serialize)]
@@ -74,8 +80,15 @@ pub fn is_supported_image(path: &Path) -> bool {
 }
 
 pub fn collect_images(folder: &Path) -> Result<Vec<PathBuf>> {
+    use std::collections::HashSet;
+
     let mut files = Vec::new();
+    let mut visited_dirs: HashSet<PathBuf> = HashSet::new();
+    let mut seen_files: HashSet<PathBuf> = HashSet::new();
+    let root_canon = folder.canonicalize().unwrap_or_else(|_| folder.to_path_buf());
+    visited_dirs.insert(root_canon);
     let mut stack = vec![folder.to_path_buf()];
+
     while let Some(dir) = stack.pop() {
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
@@ -85,14 +98,23 @@ pub fn collect_images(folder: &Path) -> Result<Vec<PathBuf>> {
             if name.to_string_lossy().starts_with('.') {
                 continue;
             }
-            let Ok(kind) = entry.file_type() else {
+            let path = entry.path();
+            // Follow symlinks while skipping broken ones.
+            let Ok(meta) = std::fs::metadata(&path) else {
                 continue;
             };
-            let path = entry.path();
-            if kind.is_dir() {
-                stack.push(path);
-            } else if kind.is_file() && is_supported_image(&path) {
-                files.push(path);
+            if meta.is_dir() {
+                let Ok(canon) = path.canonicalize() else {
+                    continue;
+                };
+                if visited_dirs.insert(canon) {
+                    stack.push(path);
+                }
+            } else if meta.is_file() && is_supported_image(&path) {
+                let canon = path.canonicalize().unwrap_or_else(|_| path.clone());
+                if seen_files.insert(canon) {
+                    files.push(path);
+                }
             }
         }
     }
@@ -158,16 +180,27 @@ pub fn stats(cache_dir: &Path, folder: Option<&Path>) -> Result<CacheStats> {
             }
         }
     }
-    let folder_images = match folder {
-        Some(dir) if dir.is_dir() => Some(collect_images(dir)?.len()),
-        Some(_) => Some(0),
-        None => None,
+    let (folder_exists, folder_images, folder_cached, folder_pending) = match folder {
+        Some(dir) if dir.is_dir() => {
+            let images = collect_images(dir)?;
+            let cached = images
+                .iter()
+                .filter(|img| check(cache_dir, img).is_ok_and(|c| c.hit))
+                .count();
+            let pending = images.len().saturating_sub(cached);
+            (Some(true), Some(images.len()), Some(cached), Some(pending))
+        }
+        Some(_) => (Some(false), Some(0), Some(0), Some(0)),
+        None => (None, None, None, None),
     };
     Ok(CacheStats {
         cache_dir: cache_dir.display().to_string(),
         cached_entries,
         cache_bytes,
+        folder_exists,
         folder_images,
+        folder_cached,
+        folder_pending,
     })
 }
 
