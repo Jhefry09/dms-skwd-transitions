@@ -177,6 +177,8 @@ PluginComponent {
     property bool _powerProfileInitialized: false
     property var _savedAnimatedBeforePower: ({})
     property var _powerSkipGuard: ({})
+    property int _powerSkipSeq: 0
+    property var _pendingPowerSkip: ({})
     property var _staticSkipQueue: []
     property var _staticSkipCurrent: null
     property bool _staticSkipToastShown: false
@@ -613,7 +615,7 @@ PluginComponent {
                     restoredScreens[scrName] = true;
                     restoredAny = true;
                     root._applyBridgeBypass = false;
-                    root.applyWallpaperWithCover(rec.originalPath, scrName);
+                    root.applyWallpaperWithCover(rec.originalPath, scrName, true);
                 } else {
                     delete savedMap[scrName];
                 }
@@ -683,8 +685,11 @@ PluginComponent {
     }
 
     function resolveCyclingFolderForScreen(screenName, fallbackPath) {
+        let fallbackRecursive = !!SessionData.wallpaperCyclingRecursive;
         if (screenName && SessionData.perMonitorWallpaper && typeof SessionData.getMonitorCyclingSettings === "function") {
             const ms = SessionData.getMonitorCyclingSettings(screenName);
+            if (ms && ms.recursive !== undefined)
+                fallbackRecursive = !!ms.recursive;
             if (ms && ms.folderPath)
                 return { folder: stripFileScheme(String(ms.folderPath)), recursive: !!ms.recursive };
         }
@@ -703,7 +708,7 @@ PluginComponent {
         if (!folder || folder.indexOf("/video-bridges") >= 0) {
             folder = stripFileScheme(String(pluginData.downloadFolder || pluginData.wallpapersFolder || ""));
         }
-        return { folder: folder, recursive: !!SessionData.wallpaperCyclingRecursive };
+        return { folder: folder, recursive: fallbackRecursive };
     }
 
     function _folderCacheKey(folder, recursive) {
@@ -875,6 +880,46 @@ PluginComponent {
         return false;
     }
 
+    function schedulePowerSkipCommit(screenName, skippedPath, targetPath) {
+        if (!screenName || !targetPath || typeof SessionData === "undefined")
+            return;
+        root._powerSkipSeq += 1;
+        const seq = root._powerSkipSeq;
+        const map = Object.assign({}, root._pendingPowerSkip);
+        map[screenName] = {
+            seq: seq,
+            skippedPath: skippedPath || "",
+            targetPath: targetPath
+        };
+        root._pendingPowerSkip = map;
+        Qt.callLater(() => root.flushPowerSkip(screenName, seq));
+    }
+
+    function flushPowerSkip(screenName, seq) {
+        const rec = root._pendingPowerSkip[screenName];
+        if (!rec || rec.seq !== seq)
+            return;
+        const map = Object.assign({}, root._pendingPowerSkip);
+        delete map[screenName];
+        root._pendingPowerSkip = map;
+        if (!root.enabled || typeof SessionData === "undefined")
+            return;
+        const currentRaw = SessionData.getMonitorWallpaper(screenName) || SessionData.wallpaperPath || "";
+        if (rec.skippedPath && currentRaw && currentRaw !== rec.skippedPath && root.shouldSkipWallpaperNow(currentRaw, "") === "") {
+            return;
+        }
+        root._committingApply = true;
+        try {
+            if (SessionData.perMonitorWallpaper && typeof SessionData.setMonitorWallpaper === "function") {
+                SessionData.setMonitorWallpaper(screenName, rec.targetPath);
+            } else {
+                SessionData.setWallpaper(rec.targetPath);
+            }
+        } finally {
+            root._committingApply = false;
+        }
+    }
+
     function _applyPickedStaticWallpaper(screenName, currentPath, kind, prevStaticPath, entries) {
         if (!Array.isArray(entries) || entries.length === 0)
             return false;
@@ -897,7 +942,7 @@ PluginComponent {
         }
         root._staticSkipToastShown = false;
         root.recordSavedAnimated(screenName, currentPath, picked, kind);
-        root.applyWallpaperWithCover(picked, screenName, true);
+        root.schedulePowerSkipCommit(screenName, currentPath, picked);
         return true;
     }
 
@@ -1255,7 +1300,7 @@ PluginComponent {
                         }
                         if (req.applyToDms) {
                             root._applyBridgeBypass = true;
-                            root.applyWallpaperWithCover(String(res.bridge_path), req.screenName);
+                            root.applyWallpaperWithCover(String(res.bridge_path), req.screenName, true);
                             root._applyBridgeBypass = false;
                         }
                         return;
@@ -1267,7 +1312,7 @@ PluginComponent {
                         console.warn("DmsSkwdTransitions video bridge:", res.message || "failed");
                         if (req.applyToDms) {
                             root._applyBridgeBypass = true;
-                            root.applyWallpaperWithCover(req.videoPath, req.screenName);
+                            root.applyWallpaperWithCover(req.videoPath, req.screenName, true);
                             root._applyBridgeBypass = false;
                         }
                     }
@@ -1285,7 +1330,7 @@ PluginComponent {
                 failed[req.videoPath] = true;
                 root._videoBridgeFailedPaths = failed;
                 root._applyBridgeBypass = true;
-                root.applyWallpaperWithCover(req.videoPath, req.screenName);
+                root.applyWallpaperWithCover(req.videoPath, req.screenName, true);
                 root._applyBridgeBypass = false;
             }
             Qt.callLater(() => root.drainVideoBridgeQueue());
@@ -1836,15 +1881,22 @@ PluginComponent {
                     if (fi.folder && (root.effectiveWeScenePolicy === "skip" || root.effectiveVideoPolicy === "skip")) {
                         Qt.callLater(() => root.prefetchFolderEntries(fi.folder, fi.recursive, modelData.name, null));
                     }
-                    if (root.enabled && root.weEnabled && root.extractWeBridgeId(currentScreenWallpaper) !== "") {
-                        Qt.callLater(() => root.syncWeForScreen(modelData.name, transWindow.currentScreenWallpaper));
-                    } else if (root.enabled && root.videoPlaybackBackend === "skwd-paper" && root.extractVideoBridgeId(currentScreenWallpaper) !== "") {
-                        Qt.callLater(() => root.syncVideoForScreen(modelData.name, transWindow.currentScreenWallpaper));
-                    } else if (root.enabled && root.videoPlaybackBackend === "skwd-paper" && root.videoInterceptExternal && root.isVideoPath(rawScreenWallpaper)) {
-                        Qt.callLater(() => root.requestVideoBridge(transWindow.rawScreenWallpaper, modelData.name, true));
-                    } else if (root.weEnabled || root.videoPlaybackBackend === "skwd-paper") {
-                        Qt.callLater(() => root.stopWeOnScreen(modelData.name));
-                    }
+                    Qt.callLater(() => {
+                        if (!root.enabled)
+                            return;
+                        const enforced = root.enforcePowerPolicyForScreen(modelData.name, transWindow.rawScreenWallpaper, transWindow.currentScreenWallpaper, "");
+                        if (enforced)
+                            return;
+                        if (root.weEnabled && root.extractWeBridgeId(transWindow.currentScreenWallpaper) !== "") {
+                            root.syncWeForScreen(modelData.name, transWindow.currentScreenWallpaper);
+                        } else if (root.videoPlaybackBackend === "skwd-paper" && root.extractVideoBridgeId(transWindow.currentScreenWallpaper) !== "") {
+                            root.syncVideoForScreen(modelData.name, transWindow.currentScreenWallpaper);
+                        } else if (root.videoPlaybackBackend === "skwd-paper" && root.videoInterceptExternal && root.isVideoPath(transWindow.rawScreenWallpaper)) {
+                            root.requestVideoBridge(transWindow.rawScreenWallpaper, modelData.name, true, false);
+                        } else if (root.weEnabled || root.videoPlaybackBackend === "skwd-paper") {
+                            root.stopWeOnScreen(modelData.name);
+                        }
+                    });
                 }
 
                 onScreenHasAnimatedWallpaperChanged: {
@@ -2347,6 +2399,8 @@ PluginComponent {
                 }
 
                 onVideoPosterPendingChanged: {
+                    if (_holdingPowerSkipCover || root.shouldSkipWallpaperNow(rawScreenWallpaper, currentScreenWallpaper) !== "")
+                        return;
                     if (videoPosterPending) {
                         holdCoverForVideoPoster();
                     } else if (_holdingVideoCover) {
@@ -2363,7 +2417,6 @@ PluginComponent {
                 }
 
                 onCurrentScreenWallpaperChanged: {
-                    root.cancelPendingApply();
                     const newPath = currentScreenWallpaper;
                     const nextWeId = root.extractWeBridgeId(newPath);
                     const nextVidId = root.extractVideoBridgeId(newPath);
@@ -2422,6 +2475,11 @@ PluginComponent {
                     videoPosterTimeoutTimer.stop();
 
                     if (!lastWallpaper) {
+                        _holdingPowerSkipCover = false;
+                        powerSkipCoverSafetyTimer.stop();
+                        if (isPreparing) {
+                            cancelTransition(false);
+                        }
                         lastWallpaper = newPath;
                         if (nextWeId !== "" && root.weEnabled) {
                             root.syncWeForScreen(modelData.name, newPath);
