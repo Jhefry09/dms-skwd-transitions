@@ -4669,6 +4669,17 @@ class CodeRabbitAuditFixesTests(unittest.TestCase):
                 [Path(p).name for p in res_flat["files"]],
                 ["alpine.jpg", "sunset.webp"],
             )
+            self.assertEqual(
+                [(Path(e["path"]).name, e["is_static"]) for e in res_flat["entries"]],
+                [
+                    ("alpine.jpg", True),
+                    ("Anime [we-3135696887].jpg", False),
+                    ("clip.mp4", False),
+                    ("Loop [vid-abcdef123456].jpg", False),
+                    ("sunset.webp", True),
+                    ("we-3354366708.png", False),
+                ],
+            )
 
             res_rec = wd.handle_list_static_wallpapers({"folder": str(root), "recursive": True})
             self.assertEqual(res_rec["count"], 3)
@@ -4676,6 +4687,7 @@ class CodeRabbitAuditFixesTests(unittest.TestCase):
                 [Path(p).name for p in res_rec["files"]],
                 ["alpine.jpg", "forest.png", "sunset.webp"],
             )
+            self.assertEqual(len(res_rec["entries"]), 8)
 
 
 if __name__ == "__main__":

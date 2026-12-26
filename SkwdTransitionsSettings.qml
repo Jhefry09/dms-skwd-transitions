@@ -121,7 +121,7 @@ PluginSettings {
                 qualityOverride: "performance",
                 renderScaleOverride: 0.5,
                 disableAutoPrepAI: true,
-                idleOverlayOverride: "always-unmap",
+                idleOverlayOverride: "unmap-on-animated",
                 sceneMaxDimension: 1280,
                 sceneMaxFps: 24,
                 sceneDisableParticles: true,

@@ -45,7 +45,7 @@ PluginComponent {
                 qualityOverride: "performance",
                 renderScaleOverride: 0.5,
                 disableAutoPrepAI: true,
-                idleOverlayOverride: "always-unmap",
+                idleOverlayOverride: "unmap-on-animated",
                 sceneMaxDimension: 1280,
                 sceneMaxFps: 24,
                 sceneDisableParticles: true,
@@ -180,6 +180,8 @@ PluginComponent {
     property var _staticSkipQueue: []
     property var _staticSkipCurrent: null
     property bool _staticSkipToastShown: false
+    property var _folderEntriesCache: ({})
+    property bool _pendingPreserveCycling: false
 
     readonly property color themeAccentRich: Theme.isLightMode ? Theme.primary : (Theme.inversePrimary || Theme.primary)
     readonly property color themeAccentSoft: Theme.isLightMode ? Theme.primaryContainer : Theme.primary
@@ -627,7 +629,11 @@ PluginComponent {
                 continue;
             const raw = SessionData.getMonitorWallpaper(scr.name) || SessionData.wallpaperPath || "";
             const img = resolveScreenWallpaper(scr.name);
-            enforcePowerPolicyForScreen(scr.name, raw, img);
+            const fi = resolveCyclingFolderForScreen(scr.name, raw || img);
+            if (fi.folder && (root.effectiveWeScenePolicy === "skip" || root.effectiveVideoPolicy === "skip")) {
+                prefetchFolderEntries(fi.folder, fi.recursive, scr.name, null);
+            }
+            enforcePowerPolicyForScreen(scr.name, raw, img, root.isStaticWallpaperPath(img) ? img : "");
         }
         if ((root.effectiveWeScenePolicy === "allow" || root.effectiveWeScenePolicy === "optimize")
                 && (Object.keys(root.activeWeMonitors).length > 0 || Object.keys(root.activeVideoMonitors).length > 0)) {
@@ -650,7 +656,182 @@ PluginComponent {
         root._savedAnimatedBeforePower = map;
     }
 
-    function enforcePowerPolicyForScreen(screenName, rawPath, imagePath) {
+    function isStaticWallpaperPath(path) {
+        const clean = stripFileScheme(path);
+        if (!clean || clean.startsWith("#"))
+            return false;
+        if (isVideoPath(clean))
+            return false;
+        if (extractWeBridgeId(clean) !== "")
+            return false;
+        if (extractVideoBridgeId(clean) !== "")
+            return false;
+        return true;
+    }
+
+    function shouldSkipWallpaperNow(rawPath, imagePath) {
+        if (!root.enabled)
+            return "";
+        const candidate = imagePath || rawPath || "";
+        const weId = extractWeBridgeId(candidate) || extractWeBridgeId(rawPath);
+        if (weId !== "" && root.effectiveWeScenePolicy === "skip")
+            return "we";
+        const vidId = extractVideoBridgeId(candidate) || extractVideoBridgeId(rawPath);
+        if ((isVideoPath(rawPath) || vidId !== "") && root.effectiveVideoPolicy === "skip")
+            return "video";
+        return "";
+    }
+
+    function resolveCyclingFolderForScreen(screenName, fallbackPath) {
+        if (screenName && SessionData.perMonitorWallpaper && typeof SessionData.getMonitorCyclingSettings === "function") {
+            const ms = SessionData.getMonitorCyclingSettings(screenName);
+            if (ms && ms.folderPath)
+                return { folder: stripFileScheme(String(ms.folderPath)), recursive: !!ms.recursive };
+        }
+        if (SessionData.wallpaperCyclingFolderPath) {
+            return {
+                folder: stripFileScheme(String(SessionData.wallpaperCyclingFolderPath)),
+                recursive: !!SessionData.wallpaperCyclingRecursive
+            };
+        }
+        const clean = stripFileScheme(fallbackPath);
+        let folder = "";
+        const slashIdx = clean.lastIndexOf("/");
+        if (slashIdx > 0) {
+            folder = clean.substring(0, slashIdx);
+        }
+        if (!folder || folder.indexOf("/video-bridges") >= 0) {
+            folder = stripFileScheme(String(pluginData.downloadFolder || pluginData.wallpapersFolder || ""));
+        }
+        return { folder: folder, recursive: !!SessionData.wallpaperCyclingRecursive };
+    }
+
+    function _folderCacheKey(folder, recursive) {
+        return String(folder || "") + "|" + (recursive ? "1" : "0");
+    }
+
+    function storeFolderEntriesCache(folder, recursive, entries) {
+        if (!folder || !Array.isArray(entries))
+            return;
+        const copy = Object.assign({}, root._folderEntriesCache);
+        copy[_folderCacheKey(folder, recursive)] = { entries: entries, ts: Date.now() };
+        root._folderEntriesCache = copy;
+    }
+
+    function prefetchFolderEntries(folder, recursive, screenName, onReady) {
+        if (!folder) {
+            if (onReady) onReady(null);
+            return;
+        }
+        const useLibrary = typeof WallpaperLibraryService !== "undefined"
+            && typeof WallpaperLibraryService.list === "function"
+            && !!WallpaperLibraryService.connected;
+        if (useLibrary) {
+            WallpaperLibraryService.list([{ "path": folder, "recursive": !!recursive }], result => {
+                if (result && Array.isArray(result.items) && result.items.length > 0) {
+                    const mapped = [];
+                    for (let i = 0; i < result.items.length; i++) {
+                        const it = result.items[i];
+                        if (!it || !it.path) continue;
+                        const resolved = (typeof WallpaperLibraryService.variantFor === "function")
+                            ? (WallpaperLibraryService.variantFor(it, screenName) || it.path)
+                            : it.path;
+                        mapped.push({
+                            path: String(resolved),
+                            is_static: root.isStaticWallpaperPath(it.path) && root.isStaticWallpaperPath(resolved)
+                        });
+                    }
+                    root.storeFolderEntriesCache(folder, recursive, mapped);
+                    if (onReady) onReady(mapped);
+                } else {
+                    if (onReady) onReady(null);
+                }
+            });
+            return;
+        }
+        if (onReady) onReady(null);
+    }
+
+    function _findEntryIndex(entries, targetPath) {
+        const norm = stripFileScheme(targetPath);
+        if (!norm) return -1;
+        for (let i = 0; i < entries.length; i++) {
+            if (stripFileScheme(entries[i].path) === norm)
+                return i;
+        }
+        const slash = norm.lastIndexOf("/");
+        const base = slash >= 0 ? norm.substring(slash + 1) : norm;
+        if (base) {
+            for (let i = 0; i < entries.length; i++) {
+                const ep = stripFileScheme(entries[i].path);
+                const es = ep.lastIndexOf("/");
+                if ((es >= 0 ? ep.substring(es + 1) : ep) === base)
+                    return i;
+            }
+        }
+        return -1;
+    }
+
+    function pickNextStaticEntry(entries, prevPath, skippedPath, isRandom) {
+        if (!Array.isArray(entries) || entries.length === 0)
+            return "";
+        const staticIndices = [];
+        for (let i = 0; i < entries.length; i++) {
+            if (entries[i] && entries[i].is_static)
+                staticIndices.push(i);
+        }
+        if (staticIndices.length === 0)
+            return "";
+        const prevNorm = stripFileScheme(prevPath);
+        const skippedNorm = stripFileScheme(skippedPath);
+        if (isRandom) {
+            if (staticIndices.length === 1)
+                return String(entries[staticIndices[0]].path);
+            const pool = staticIndices.filter(idx => stripFileScheme(entries[idx].path) !== prevNorm);
+            const chosen = pool.length > 0 ? pool : staticIndices;
+            return String(entries[chosen[Math.floor(Math.random() * chosen.length)]].path);
+        }
+        const n = entries.length;
+        const curIdx = _findEntryIndex(entries, skippedNorm);
+        const prevIdx = _findEntryIndex(entries, prevNorm);
+        let step = 1;
+        if (prevIdx >= 0 && curIdx >= 0) {
+            if (curIdx === prevIdx - 1 || (prevIdx === 0 && curIdx === n - 1)) {
+                step = -1;
+            }
+        }
+        if (curIdx >= 0) {
+            for (let k = 1; k <= n; k++) {
+                const idx = (curIdx + step * k + n * 2) % n;
+                if (entries[idx] && entries[idx].is_static) {
+                    if (staticIndices.length === 1 || stripFileScheme(entries[idx].path) !== prevNorm)
+                        return String(entries[idx].path);
+                }
+            }
+        } else if (prevIdx >= 0) {
+            for (let k = 1; k <= n; k++) {
+                const idx = (prevIdx + k) % n;
+                if (entries[idx] && entries[idx].is_static) {
+                    if (staticIndices.length === 1 || stripFileScheme(entries[idx].path) !== prevNorm)
+                        return String(entries[idx].path);
+                }
+            }
+        } else {
+            const skLow = skippedNorm.toLowerCase();
+            let ins = 0;
+            while (ins < n && stripFileScheme(entries[ins].path).toLowerCase() <= skLow) {
+                ins += 1;
+            }
+            for (let k = 0; k < n; k++) {
+                const idx = (ins + k) % n;
+                if (entries[idx] && entries[idx].is_static)
+                    return String(entries[idx].path);
+            }
+        }
+        return String(entries[staticIndices[0]].path);
+    }
+
+    function enforcePowerPolicyForScreen(screenName, rawPath, imagePath, prevStaticPath) {
         if (!root.enabled || !screenName)
             return false;
         const candidate = imagePath || rawPath || "";
@@ -659,7 +840,7 @@ PluginComponent {
             if (root.effectiveWeScenePolicy === "skip") {
                 stopWeOnScreen(screenName);
                 recordSavedAnimated(screenName, rawPath || candidate, "", "we");
-                skipToNextStaticWallpaper(screenName, rawPath || candidate, "we");
+                skipToNextStaticWallpaper(screenName, rawPath || candidate, "we", prevStaticPath || "");
                 return true;
             }
             if (root.effectiveWeScenePolicy === "static-bridge") {
@@ -677,7 +858,7 @@ PluginComponent {
             if (root.effectiveVideoPolicy === "skip") {
                 stopWeOnScreen(screenName);
                 recordSavedAnimated(screenName, rawPath || candidate, "", "video");
-                skipToNextStaticWallpaper(screenName, rawPath || candidate, "video");
+                skipToNextStaticWallpaper(screenName, rawPath || candidate, "video", prevStaticPath || "");
                 return true;
             }
             if (root.effectiveVideoPolicy === "static-poster") {
@@ -694,14 +875,43 @@ PluginComponent {
         return false;
     }
 
-    function skipToNextStaticWallpaper(screenName, currentPath, kind) {
+    function _applyPickedStaticWallpaper(screenName, currentPath, kind, prevStaticPath, entries) {
+        if (!Array.isArray(entries) || entries.length === 0)
+            return false;
+        let isRandom = !!SessionData.wallpaperCyclingRandom;
+        if (screenName && SessionData.perMonitorWallpaper && typeof SessionData.getMonitorCyclingSettings === "function") {
+            const ms = SessionData.getMonitorCyclingSettings(screenName);
+            if (ms && ms.random !== undefined)
+                isRandom = !!ms.random;
+        }
+        const picked = pickNextStaticEntry(entries, prevStaticPath, currentPath, isRandom);
+        if (!picked) {
+            if (!root._staticSkipToastShown && typeof ToastService !== "undefined" && typeof ToastService.showInfo === "function") {
+                root._staticSkipToastShown = true;
+                ToastService.showInfo("Power Saver", "No static wallpapers found in folder; keeping static bridge/poster.");
+            }
+            if (kind === "video" && root.isVideoPath(currentPath)) {
+                root.requestVideoBridge(currentPath, screenName, true, true);
+            }
+            return false;
+        }
+        root._staticSkipToastShown = false;
+        root.recordSavedAnimated(screenName, currentPath, picked, kind);
+        root.applyWallpaperWithCover(picked, screenName, true);
+        return true;
+    }
+
+    function skipToNextStaticWallpaper(screenName, currentPath, kind, prevStaticPath) {
         const now = Date.now();
         const guard = Object.assign({}, root._powerSkipGuard);
         const entry = guard[screenName] || { count: 0, lastTs: 0, lastSkipped: "" };
         if (now - entry.lastTs > 5000) {
             entry.count = 0;
         }
-        if ((entry.lastSkipped === currentPath && now - entry.lastTs < 1500) || entry.count >= 3) {
+        if (entry.lastSkipped === currentPath && now - entry.lastTs < 1500) {
+            return;
+        }
+        if (entry.count >= 3) {
             console.warn("DmsSkwdTransitions power skip guard tripped on", screenName, "- keeping static bridge/poster");
             return;
         }
@@ -711,25 +921,36 @@ PluginComponent {
         guard[screenName] = entry;
         root._powerSkipGuard = guard;
 
-        const clean = stripFileScheme(currentPath);
-        let folder = "";
-        const slashIdx = clean.lastIndexOf("/");
-        if (slashIdx > 0) {
-            folder = clean.substring(0, slashIdx);
+        const folderInfo = resolveCyclingFolderForScreen(screenName, currentPath);
+        const folder = folderInfo.folder;
+        const recursive = folderInfo.recursive;
+        const cacheKey = _folderCacheKey(folder, recursive);
+        const cached = root._folderEntriesCache[cacheKey];
+        if (cached && Array.isArray(cached.entries) && cached.entries.length > 0 && (now - cached.ts) < 300000) {
+            root._applyPickedStaticWallpaper(screenName, currentPath, kind, prevStaticPath, cached.entries);
+            if ((now - cached.ts) > 60000) {
+                root.prefetchFolderEntries(folder, recursive, screenName, null);
+            }
+            return;
         }
-        if (!folder || folder.indexOf("/video-bridges") >= 0) {
-            folder = String(pluginData.downloadFolder || pluginData.wallpapersFolder || SessionData.wallpaperCyclingFolderPath || "");
-        }
-        const q = root._staticSkipQueue.filter(e => e.screenName !== screenName);
-        q.push({
-            screenName: screenName,
-            currentPath: currentPath,
-            folder: folder,
-            recursive: !!SessionData.wallpaperCyclingRecursive,
-            kind: kind
+
+        root.prefetchFolderEntries(folder, recursive, screenName, entries => {
+            if (entries && entries.length > 0) {
+                root._applyPickedStaticWallpaper(screenName, currentPath, kind, prevStaticPath, entries);
+                return;
+            }
+            const q = root._staticSkipQueue.filter(e => e.screenName !== screenName);
+            q.push({
+                screenName: screenName,
+                currentPath: currentPath,
+                prevStaticPath: prevStaticPath || "",
+                folder: folder,
+                recursive: recursive,
+                kind: kind
+            });
+            root._staticSkipQueue = q;
+            drainStaticSkipQueue();
         });
-        root._staticSkipQueue = q;
-        drainStaticSkipQueue();
     }
 
     function drainStaticSkipQueue() {
@@ -765,10 +986,13 @@ PluginComponent {
                     return;
                 try {
                     const data = JSON.parse(lines[lines.length - 1]);
-                    if (data.type !== "static_wallpapers" || !Array.isArray(data.files))
+                    if (data.type !== "static_wallpapers")
                         return;
-                    const files = data.files;
-                    if (files.length === 0) {
+                    const entries = Array.isArray(data.entries) && data.entries.length > 0
+                        ? data.entries
+                        : (Array.isArray(data.files) ? data.files.map(p => ({ path: p, is_static: true })) : []);
+                    root.storeFolderEntriesCache(req.folder, req.recursive, entries);
+                    if (entries.length === 0) {
                         if (!root._staticSkipToastShown && typeof ToastService !== "undefined" && typeof ToastService.showInfo === "function") {
                             root._staticSkipToastShown = true;
                             ToastService.showInfo("Power Saver", "No static wallpapers found in folder; keeping static bridge/poster.");
@@ -778,16 +1002,7 @@ PluginComponent {
                         }
                         return;
                     }
-                    root._staticSkipToastShown = false;
-                    let picked = files[0];
-                    if (SessionData.wallpaperCyclingRandom && files.length > 1) {
-                        picked = files[Math.floor(Math.random() * files.length)];
-                    } else if (files.length > 1) {
-                        const idx = files.indexOf(root.stripFileScheme(req.currentPath));
-                        picked = files[(idx >= 0 ? idx + 1 : 0) % files.length];
-                    }
-                    root.recordSavedAnimated(req.screenName, req.currentPath, picked, req.kind);
-                    root.applyWallpaperWithCover(picked, req.screenName);
+                    root._applyPickedStaticWallpaper(req.screenName, req.currentPath, req.kind, req.prevStaticPath, entries);
                 } catch (e) {
                     console.warn("DmsSkwdTransitions static skip: invalid response");
                 }
@@ -1523,6 +1738,7 @@ PluginComponent {
                     && typeof VideoWallpaperService.framePending === "function"
                     && VideoWallpaperService.framePending(rawScreenWallpaper)
                 property bool _holdingVideoCover: false
+                property bool _holdingPowerSkipCover: false
                 property bool _preCoverActive: false
                 property int _preCoverSeq: 0
                 property int _preCoverSwapsRemaining: 0
@@ -1616,6 +1832,10 @@ PluginComponent {
                     requestClearFrame();
                     scheduleRaiseSurface(2500);
                     scheduleIdleUnmap();
+                    const fi = root.resolveCyclingFolderForScreen(modelData.name, rawScreenWallpaper || currentScreenWallpaper);
+                    if (fi.folder && (root.effectiveWeScenePolicy === "skip" || root.effectiveVideoPolicy === "skip")) {
+                        Qt.callLater(() => root.prefetchFolderEntries(fi.folder, fi.recursive, modelData.name, null));
+                    }
                     if (root.enabled && root.weEnabled && root.extractWeBridgeId(currentScreenWallpaper) !== "") {
                         Qt.callLater(() => root.syncWeForScreen(modelData.name, transWindow.currentScreenWallpaper));
                     } else if (root.enabled && root.videoPlaybackBackend === "skwd-paper" && root.extractVideoBridgeId(currentScreenWallpaper) !== "") {
@@ -1698,6 +1918,57 @@ PluginComponent {
                             transWindow.cancelTransition(true);
                         }
                     }
+                }
+
+                Timer {
+                    id: powerSkipCoverSafetyTimer
+                    interval: 1500
+                    repeat: false
+                    onTriggered: {
+                        transWindow._holdingPowerSkipCover = false;
+                        if (transWindow.isPreparing && !transWindow.isTransitioning && !transWindow.waitingForImages && !checkProcess.running && !transWindow._holdingVideoCover) {
+                            transWindow.cancelTransition(false);
+                        }
+                    }
+                }
+
+                function holdCoverForPowerSkip() {
+                    if (!root.enabled || screenOccludedByFullscreen || !lastWallpaper)
+                        return;
+                    if (isTransitioning && targetWallpaper && root.isStaticWallpaperPath(targetWallpaper)) {
+                        lastWallpaper = targetWallpaper;
+                    }
+                    requestId += 1;
+                    activeCheckRequestId = 0;
+                    pendingTargetWallpaper = "";
+                    checkingPath = "";
+                    checkProcess.running = false;
+                    targetWallpaper = "";
+                    raiseDelayTimer.stop();
+                    idleUnmapTimer.stop();
+                    surfaceBounceRestoreTimer.stop();
+                    clearFrameSafetyTimer.stop();
+                    imageLoadTimeoutTimer.stop();
+                    firstFrameSafetyTimer.stop();
+                    animTimeoutTimer.stop();
+                    preCoverSafetyTimer.stop();
+                    videoPosterTimeoutTimer.stop();
+                    surfaceBounce = false;
+                    idleUnmapped = false;
+                    clearingFrame = false;
+                    pendingClearFrame = false;
+                    _holdingVideoCover = false;
+                    _preCoverActive = false;
+                    _preCoverSeq = 0;
+                    _preCoverSwapsRemaining = 0;
+                    springAnim.running = false;
+                    waitingForImages = false;
+                    waitingForFirstEffectFrame = false;
+                    _holdingPowerSkipCover = true;
+                    isPreparing = true;
+                    isTransitioning = false;
+                    powerSkipCoverSafetyTimer.restart();
+                    invalidate();
                 }
 
                 function holdCoverForVideoPoster() {
@@ -1820,10 +2091,12 @@ PluginComponent {
                     waitingForImages = false;
                     waitingForFirstEffectFrame = false;
                     _holdingVideoCover = false;
+                    _holdingPowerSkipCover = false;
                     _preCoverActive = false;
                     _preCoverSeq = 0;
                     _preCoverSwapsRemaining = 0;
                     videoPosterTimeoutTimer.stop();
+                    powerSkipCoverSafetyTimer.stop();
                     preCoverSafetyTimer.stop();
                     isTransitioning = false;
                     isPreparing = false;
@@ -1991,10 +2264,12 @@ PluginComponent {
                     waitingForImages = false;
                     waitingForFirstEffectFrame = false;
                     _holdingVideoCover = false;
+                    _holdingPowerSkipCover = false;
                     _preCoverActive = false;
                     _preCoverSeq = 0;
                     _preCoverSwapsRemaining = 0;
                     videoPosterTimeoutTimer.stop();
+                    powerSkipCoverSafetyTimer.stop();
                     preCoverSafetyTimer.stop();
                     clearingFrame = false;
                     pendingClearFrame = false;
@@ -2058,6 +2333,14 @@ PluginComponent {
                 }
 
                 onRawScreenWallpaperChanged: {
+                    const skipKind = root.shouldSkipWallpaperNow(rawScreenWallpaper, currentScreenWallpaper);
+                    if (skipKind !== "") {
+                        if (!screenOccludedByFullscreen && lastWallpaper !== "") {
+                            holdCoverForPowerSkip();
+                        }
+                        root.enforcePowerPolicyForScreen(modelData.name, rawScreenWallpaper, currentScreenWallpaper, lastWallpaper);
+                        return;
+                    }
                     if (videoPosterPending) {
                         holdCoverForVideoPoster();
                     }
@@ -2085,9 +2368,24 @@ PluginComponent {
                     const nextWeId = root.extractWeBridgeId(newPath);
                     const nextVidId = root.extractVideoBridgeId(newPath);
                     const rawNow = SessionData.getMonitorWallpaper(modelData.name) || SessionData.wallpaperPath || "";
-                    if (root.enabled && root.enforcePowerPolicyForScreen(modelData.name, rawNow, newPath)) {
+                    const skipKind = root.shouldSkipWallpaperNow(rawNow, newPath);
+                    if (skipKind !== "") {
+                        if (!screenOccludedByFullscreen && lastWallpaper !== "" && !_holdingPowerSkipCover) {
+                            holdCoverForPowerSkip();
+                        }
+                        root.enforcePowerPolicyForScreen(modelData.name, rawNow, newPath, lastWallpaper);
+                        return;
+                    }
+                    if (root.enabled && root.enforcePowerPolicyForScreen(modelData.name, rawNow, newPath, lastWallpaper)) {
                         if (root.effectiveWeScenePolicy === "skip" || root.effectiveVideoPolicy === "skip") {
                             return;
+                        }
+                    }
+                    const fi = root.resolveCyclingFolderForScreen(modelData.name, rawNow || newPath);
+                    if (fi.folder && (root.effectiveWeScenePolicy === "skip" || root.effectiveVideoPolicy === "skip")) {
+                        const ck = root._folderCacheKey(fi.folder, fi.recursive);
+                        if (!root._folderEntriesCache[ck]) {
+                            root.prefetchFolderEntries(fi.folder, fi.recursive, modelData.name, null);
                         }
                     }
                     if (root.enabled && root.videoPlaybackBackend === "skwd-paper" && root.videoInterceptExternal
@@ -3102,7 +3400,7 @@ PluginComponent {
         }
     }
 
-    function applyWallpaperWithCover(path, screenName) {
+    function applyWallpaperWithCover(path, screenName, preserveCycling) {
         if (!path || typeof SessionData === "undefined")
             return;
         const prevSeq = root._applySeq;
@@ -3115,6 +3413,7 @@ PluginComponent {
         root._pendingPreCoverScreens = ({});
         root._pendingApplyPath = path;
         root._pendingApplyScreen = screenName || "";
+        root._pendingPreserveCycling = !!preserveCycling;
 
         if (prevSeq > 0)
             root.releasePreCoverRequested(prevSeq);
@@ -3186,8 +3485,10 @@ PluginComponent {
             return;
         const path = root._pendingApplyPath;
         const screenName = root._pendingApplyScreen;
+        const preserveCycling = root._pendingPreserveCycling;
         root._pendingApplyPath = "";
         root._pendingApplyScreen = "";
+        root._pendingPreserveCycling = false;
         root._waitingVideoPoster = false;
         root._pendingPreCoverScreens = ({});
         videoPrewarmTimer.stop();
@@ -3198,14 +3499,16 @@ PluginComponent {
         try {
             if (screenName !== "" && SessionData.perMonitorWallpaper && typeof SessionData.setMonitorWallpaper === "function") {
                 SessionData.setMonitorWallpaper(screenName, path);
-                if (typeof SessionData.setMonitorCyclingFolderPath === "function") {
+                if (!preserveCycling && typeof SessionData.setMonitorCyclingFolderPath === "function") {
                     SessionData.setMonitorCyclingFolderPath(screenName, "");
                 }
             } else {
                 SessionData.setWallpaper(path);
-                SessionData.wallpaperCyclingFolderPath = "";
-                if (typeof SessionData.saveSettings === "function") {
-                    SessionData.saveSettings();
+                if (!preserveCycling) {
+                    SessionData.wallpaperCyclingFolderPath = "";
+                    if (typeof SessionData.saveSettings === "function") {
+                        SessionData.saveSettings();
+                    }
                 }
             }
         } finally {

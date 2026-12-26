@@ -3155,37 +3155,44 @@ def handle_list_static_wallpapers(
         raw_folder = urllib.parse.unquote(urllib.parse.urlparse(raw_folder).path)
     folder = Path(raw_folder).expanduser() if raw_folder else (dest_dir or _resolve_dest_dir(""))
     if not folder.is_dir():
-        return {"type": "static_wallpapers", "folder": str(folder), "files": [], "count": 0}
+        return {"type": "static_wallpapers", "folder": str(folder), "files": [], "entries": [], "count": 0}
     recursive = bool(request.get("recursive", False))
     image_exts = frozenset(IMAGE_EXTENSIONS)
-    files: list[str] = []
+    media_exts = image_exts | frozenset(("mp4", "webm", "mkv", "mov", "m4v", "avi", "ogv"))
     if recursive:
         iterator = folder.rglob("*")
     else:
         iterator = folder.iterdir()
     try:
-        entries = list(iterator)
+        raw_entries = list(iterator)
     except OSError:
-        entries = []
-    for entry in entries:
+        raw_entries = []
+    ordered_entries: list[dict[str, Any]] = []
+    for entry in raw_entries:
         if not entry.is_file():
             continue
         if any(part.startswith(".") for part in entry.relative_to(folder).parts):
             continue
         ext = entry.suffix.lstrip(".").lower()
-        if ext not in image_exts:
+        if ext not in media_exts:
             continue
         stem = entry.stem
-        if _extract_we_bridge_id_from_stem(stem) is not None:
-            continue
-        if _extract_video_bridge_id_from_stem(stem) is not None:
-            continue
-        files.append(str(entry.resolve()))
-    files.sort(key=lambda p: p.lower())
+        is_static = (
+            ext in image_exts
+            and _extract_we_bridge_id_from_stem(stem) is None
+            and _extract_video_bridge_id_from_stem(stem) is None
+        )
+        ordered_entries.append({
+            "path": str(entry.resolve()),
+            "is_static": is_static,
+        })
+    ordered_entries.sort(key=lambda item: str(item["path"]).lower())
+    files = [str(item["path"]) for item in ordered_entries if item["is_static"]]
     return {
         "type": "static_wallpapers",
         "folder": str(folder.resolve()),
         "files": files,
+        "entries": ordered_entries,
         "count": len(files),
     }
 
