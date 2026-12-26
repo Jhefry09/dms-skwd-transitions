@@ -3197,8 +3197,8 @@ def skwd_paper_env_state_path(data_dir: Path | None = None) -> Path:
 WE_SCENE_OPT_DIMENSIONS = (1280, 1920, 2560, 4096)
 WE_SCENE_OPT_FPS = (15, 24, 30, 60)
 WE_SCENE_EFFECT_PRESETS: dict[str, tuple[int | None, int | None]] = {
-    "low": (4, 6),
-    "balanced": (6, 8),
+    "low": (4, 12),
+    "balanced": (8, 24),
     "unlimited": (None, None),
 }
 WE_SCENE_EFFECT_ORDER: dict[str, int] = {"low": 0, "balanced": 1, "unlimited": 2}
@@ -3206,7 +3206,7 @@ WE_GPU_PREFERENCES = ("auto-igpu", "discrete", "system")
 WE_SCENE_OPT_DEFAULT: dict[str, Any] = {
     "max_dimension": 1920,
     "fps": 30,
-    "effect_preset": "balanced",
+    "effect_preset": "unlimited",
     "disable_particles": False,
     "idle_seconds": 60,
 }
@@ -3371,8 +3371,8 @@ def merge_scene_policies(
     chains_vals: list[int] = []
     passes_vals: list[int] = []
     for o in opts_list:
-        preset = str(o.get("effect_preset") or "balanced")
-        ch, pa = WE_SCENE_EFFECT_PRESETS.get(preset, (6, 8))
+        preset = str(o.get("effect_preset") or "unlimited")
+        ch, pa = WE_SCENE_EFFECT_PRESETS.get(preset, (None, None))
         if ch is not None:
             chains_vals.append(ch)
         if pa is not None:

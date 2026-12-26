@@ -4512,9 +4512,17 @@ class CodeRabbitAuditFixesTests(unittest.TestCase):
                 self.assertEqual(pol["scene"]["max_dimension"], 1280)
                 self.assertEqual(pol["scene"]["fps"], 24)
                 self.assertEqual(pol["scene"]["max_effect_chains"], 4)
-                self.assertEqual(pol["scene"]["max_effect_passes"], 6)
+                self.assertEqual(pol["scene"]["max_effect_passes"], 12)
                 self.assertTrue(pol["scene"]["disable_particles"])
                 self.assertEqual(pol["idle_seconds"], 30)
+
+                # Default "unlimited" must omit chain/pass caps so bloom/combine passes are never truncated.
+                unlim_pol, _ = wd.merge_scene_policies(
+                    [wd.resolve_effective_scene_opt({}, None, None)],
+                    assets_dir="/tmp/assets",
+                )
+                self.assertNotIn("max_effect_chains", unlim_pol)
+                self.assertNotIn("max_effect_passes", unlim_pol)
                 self.assertEqual(captured_env.get("SKWD_PAPER_SCENE_MSAA"), "0")
                 self.assertEqual(captured_env.get("SKWD_PAPER_TEX_MIPS"), "0")
                 self.assertEqual(captured_env.get("LIBVA_DRIVER_NAME"), "iHD")

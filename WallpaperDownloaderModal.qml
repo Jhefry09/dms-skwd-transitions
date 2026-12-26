@@ -3665,8 +3665,8 @@ DFloatingWindow {
                                             Repeater {
                                                 model: [
                                                     { label: "Inherit", value: "inherit" },
-                                                    { label: "Low (4/6)", value: "low" },
-                                                    { label: "Balanced", value: "balanced" },
+                                                    { label: "Low (4/12)", value: "low" },
+                                                    { label: "Balanced (8/24)", value: "balanced" },
                                                     { label: "Unlimited", value: "unlimited" }
                                                 ]
                                                 delegate: DCommon.DButton {

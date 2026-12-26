@@ -309,7 +309,7 @@ PluginSettings {
         return {
             max_dimension: isNaN(dimParsed) ? 1920 : dimParsed,
             fps: isNaN(fpsParsed) ? 30 : fpsParsed,
-            effect_preset: String(root.loadValue("weSceneEffectLimit", "balanced") || "balanced"),
+            effect_preset: String(root.loadValue("weSceneEffectLimit", "unlimited") || "unlimited"),
             disable_particles: !!root.loadValue("weSceneDisableParticles", false),
             idle_seconds: isNaN(idleParsed) ? 60 : idleParsed
         };
@@ -4018,12 +4018,12 @@ PluginSettings {
         SelectionSetting {
             settingKey: "weSceneEffectLimit"
             label: "Global Effect Chain Limit"
-            description: "Bounds per-layer shader effect chains and passes inside heavy scenes."
-            defaultValue: "balanced"
+            description: "Bounds per-layer shader effect chains and passes. Keep Unlimited so multi-pass bloom/blur effects finish their final combine pass (low pass caps can leave a scene blurry)."
+            defaultValue: "unlimited"
             options: [
-                { label: "Low (4 chains / 6 passes)", value: "low" },
-                { label: "Balanced (6 chains / 8 passes)", value: "balanced" },
-                { label: "Unlimited (Scene defaults)", value: "unlimited" }
+                { label: "Unlimited (Recommended — preserves bloom/blur)", value: "unlimited" },
+                { label: "Balanced (8 chains / 24 passes)", value: "balanced" },
+                { label: "Low (4 chains / 12 passes — may truncate bloom)", value: "low" }
             ]
         }
 
@@ -4291,8 +4291,8 @@ PluginSettings {
                                     Repeater {
                                         model: [
                                             { label: "Inherit", value: "inherit" },
-                                            { label: "Low (4/6)", value: "low" },
-                                            { label: "Balanced (6/8)", value: "balanced" },
+                                            { label: "Low (4/12)", value: "low" },
+                                            { label: "Balanced (8/24)", value: "balanced" },
                                             { label: "Unlimited", value: "unlimited" }
                                         ]
                                         delegate: DCommon.DButton {

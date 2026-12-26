@@ -160,7 +160,7 @@ PluginComponent {
     readonly property var powerSceneCap: {
         if (effectiveWeScenePolicy !== "optimize" || !activePowerProfile)
             return null;
-        const cap = { effect_preset: "low" };
+        const cap = {};
         const dim = parseInt(String(activePowerProfile.sceneMaxDimension || 0), 10);
         if (!isNaN(dim) && dim > 0) cap.max_dimension = dim;
         const fps = parseInt(String(activePowerProfile.sceneMaxFps || 0), 10);
@@ -168,7 +168,7 @@ PluginComponent {
         if (activePowerProfile.sceneDisableParticles) cap.disable_particles = true;
         const idle = parseInt(String(activePowerProfile.sceneIdleSeconds || 0), 10);
         if (!isNaN(idle) && idle > 0) cap.idle_seconds = idle;
-        return cap;
+        return Object.keys(cap).length > 0 ? cap : null;
     }
     readonly property string activePowerProfileKey: activePowerProfile
         ? (String(activePowerProfile.id || "") + "|" + effectiveVideoPolicy + "|" + effectiveWeScenePolicy + "|" + effectiveTransitionMode + "|" + JSON.stringify(powerSceneCap || {}))
@@ -454,7 +454,7 @@ PluginComponent {
         const parsed = parseInt(String(pluginData.weSceneMaxFps !== undefined ? pluginData.weSceneMaxFps : "30"), 10);
         return isNaN(parsed) ? 30 : parsed;
     }
-    property string weSceneEffectLimit: pluginData.weSceneEffectLimit || "balanced"
+    property string weSceneEffectLimit: pluginData.weSceneEffectLimit || "unlimited"
     property bool weSceneDisableParticles: pluginData.weSceneDisableParticles !== undefined ? pluginData.weSceneDisableParticles : false
     property int weIdlePauseSeconds: {
         const parsed = parseInt(String(pluginData.weIdlePauseSeconds !== undefined ? pluginData.weIdlePauseSeconds : "60"), 10);
@@ -883,7 +883,7 @@ PluginComponent {
         return {
             max_dimension: root.weSceneMaxDimension,
             fps: root.weSceneMaxFps,
-            effect_preset: root.weSceneEffectLimit || "balanced",
+            effect_preset: root.weSceneEffectLimit || "unlimited",
             disable_particles: root.weSceneDisableParticles,
             idle_seconds: root.weIdlePauseSeconds
         };
