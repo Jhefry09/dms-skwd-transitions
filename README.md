@@ -199,6 +199,16 @@ See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for full license texts and 
 
 ---
 
+## Performance, Scene Optimization & Power Profiles
+
+- **Idle VRAM & Overlay Unmap:** Offscreen transition textures and `ShaderEffectSource` FBOs are instantiated only while preparing/transitioning (`coverImage` remains synchronous for zero-flash transitions). Unused auxiliary FBOs (`srcDrawing`/`srcTiming`/`srcStudioEnv`) cap to `1x1`. `Idle Overlay Surface` defaults to `Unmap on Animated Wallpapers` so no extra full-screen RGBA layer is composited over active videos or scenes.
+- **Downloader Idle Unload Timer:** Under **Wallpaper Downloader**, `Unload Downloader After Idle` (default `5 minutes`, options `0`/`1`/`3`/`5`/`10`/`15`/`30`/`-1`) frees the modal UI and cached thumbnails after closing while preserving `searchQuery`, active source, and filters. Unloading is deferred while downloads, deletes, or scene updates are busy.
+- **Scene Optimization (Global + Per-Scene):** Dedicated **Scene Optimization** section configures `skwd-paper-v2` global defaults (`max_dimension`, `fps`, effect chain/pass limits, `disable_particles`, `idle_seconds`, Low-VRAM `SKWD_PAPER_SCENE_MSAA=0`/`SKWD_PAPER_TEX_MIPS=0`, and GPU/Vulkan ICD selection including Intel-only ICD + `LIBVA_DRIVER_NAME=iHD`). Individual scenes can override settings in `we-scene-opt.json` (both in Settings and via **Optimize** in the Downloader modal). FPS and `project.json` properties stay independent per monitor; shared `policy.scene` limits merge conservatively across simultaneous dual-monitor scenes.
+- **Optional `skwd-paper-v2` Video Backend:** Under **Video Optimization**, switch `Video Playback Engine` to `skwd-paper-v2` to route `.mp4`/`.webm` wallpapers through Vulkan Video / VAAPI hardware decoding via a static JPG bridge (`video-bridges/`, `video-bridge-index.json`) so DMS does not double-render via QtMultimedia.
+- **Power & Performance Profiles:** Reactive detection via `BatteryService` and `PowerProfileWatcher` (zero polling). Includes editable, reorderable profiles (`Power Saver (Battery)`, `On Battery`, `Plugged In (Normal)` plus custom profiles). In `Power Saver (Battery)`, videos and WE scenes are skipped to static wallpapers (with anti-loop protection and optional automatic restore when AC reconnects), `autoProcessAI` is paused, the idle overlay is unmapped, and transitions use the lightweight uncached `drawing-fallback` crossfade (`wp_crossfade.frag`).
+
+---
+
 ## License
 
 Licensed under the [MIT License](LICENSE).

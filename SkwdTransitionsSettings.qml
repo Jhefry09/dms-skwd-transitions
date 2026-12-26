@@ -104,6 +104,204 @@ PluginSettings {
     property string scenePropsError: ""
     property var _scenePropsPayload: null
 
+    property string powerExpandedId: ""
+
+    function defaultPowerProfiles() {
+        return [
+            {
+                id: "battery-saver",
+                name: "Power Saver (Battery)",
+                enabled: true,
+                matchPowerSource: "battery",
+                matchSystemProfile: "power-saver",
+                matchMaxBatteryPct: 0,
+                videoPolicy: "skip",
+                weScenePolicy: "skip",
+                transitionMode: "drawing-fallback",
+                qualityOverride: "performance",
+                renderScaleOverride: 0.5,
+                disableAutoPrepAI: true,
+                idleOverlayOverride: "always-unmap",
+                sceneMaxDimension: 1280,
+                sceneMaxFps: 24,
+                sceneDisableParticles: true,
+                sceneIdleSeconds: 30
+            },
+            {
+                id: "battery-balanced",
+                name: "On Battery",
+                enabled: true,
+                matchPowerSource: "battery",
+                matchSystemProfile: "any",
+                matchMaxBatteryPct: 0,
+                videoPolicy: "static-poster",
+                weScenePolicy: "optimize",
+                transitionMode: "normal",
+                qualityOverride: "performance",
+                renderScaleOverride: 0.5,
+                disableAutoPrepAI: true,
+                idleOverlayOverride: "unmap-on-animated",
+                sceneMaxDimension: 1280,
+                sceneMaxFps: 24,
+                sceneDisableParticles: true,
+                sceneIdleSeconds: 30
+            },
+            {
+                id: "ac-normal",
+                name: "Plugged In (Normal)",
+                enabled: true,
+                matchPowerSource: "ac",
+                matchSystemProfile: "any",
+                matchMaxBatteryPct: 0,
+                videoPolicy: "allow",
+                weScenePolicy: "allow",
+                transitionMode: "normal",
+                qualityOverride: "inherit",
+                renderScaleOverride: 0,
+                disableAutoPrepAI: false,
+                idleOverlayOverride: "inherit",
+                sceneMaxDimension: 0,
+                sceneMaxFps: 0,
+                sceneDisableParticles: false,
+                sceneIdleSeconds: 0
+            }
+        ];
+    }
+
+    property var powerProfilesList: {
+        const raw = root.loadValue("powerProfiles", null);
+        return (Array.isArray(raw) && raw.length > 0) ? raw : defaultPowerProfiles();
+    }
+
+    readonly property bool hostHasBattery: typeof BatteryService !== "undefined" && !!BatteryService.batteryAvailable
+    readonly property bool hostOnBattery: hostHasBattery && !BatteryService.isPluggedIn
+    readonly property int hostBatteryLevel: hostHasBattery ? Math.round(BatteryService.batteryLevel || 0) : 100
+    readonly property string hostSystemPowerProfile: (typeof PowerProfileWatcher !== "undefined" && PowerProfileWatcher.available && typeof PowerProfileWatcher.profileSlug === "function")
+        ? String(PowerProfileWatcher.profileSlug(PowerProfileWatcher.currentProfile) || "unknown")
+        : "unknown"
+
+    function matchedPowerProfileName() {
+        if (!root.loadValue("powerProfilesEnabled", true))
+            return "Disabled";
+        const ov = String(root.loadValue("powerProfileOverride", "") || "");
+        const list = root.powerProfilesList || [];
+        if (ov !== "") {
+            for (let i = 0; i < list.length; i++) {
+                if (list[i] && String(list[i].id || "") === ov)
+                    return String(list[i].name || ov) + " (manual)";
+            }
+        }
+        for (let i = 0; i < list.length; i++) {
+            const p = list[i];
+            if (!p || p.enabled === false) continue;
+            const src = String(p.matchPowerSource || "any").toLowerCase();
+            if (src === "battery" && !root.hostOnBattery) continue;
+            if (src === "ac" && root.hostOnBattery) continue;
+            const sp = String(p.matchSystemProfile || "any").toLowerCase();
+            if (sp !== "any" && root.hostSystemPowerProfile !== sp) continue;
+            const mp = parseInt(String(p.matchMaxBatteryPct || 0), 10);
+            if (!isNaN(mp) && mp > 0 && (!root.hostHasBattery || root.hostBatteryLevel > mp)) continue;
+            return String(p.name || p.id || "Matched");
+        }
+        return "None (Global defaults)";
+    }
+
+    function powerOverrideOptions() {
+        const opts = [{ label: "Automatic (Match Rules)", value: "" }];
+        const list = root.powerProfilesList || [];
+        for (let i = 0; i < list.length; i++) {
+            if (list[i] && list[i].id) {
+                opts.push({ label: String(list[i].name || list[i].id), value: String(list[i].id) });
+            }
+        }
+        return opts;
+    }
+
+    function persistPowerProfiles(nextList) {
+        const cloned = nextList.map(p => Object.assign({}, p));
+        root.powerProfilesList = cloned;
+        root.saveValue("powerProfiles", cloned);
+    }
+
+    function updatePowerProfileField(idx, key, val) {
+        const next = (root.powerProfilesList || []).map((p, i) => {
+            const copy = Object.assign({}, p);
+            if (i === idx)
+                copy[key] = val;
+            return copy;
+        });
+        persistPowerProfiles(next);
+    }
+
+    function movePowerProfile(idx, delta) {
+        const target = idx + delta;
+        const next = (root.powerProfilesList || []).slice();
+        if (target < 0 || target >= next.length)
+            return;
+        const tmp = next[idx];
+        next[idx] = next[target];
+        next[target] = tmp;
+        persistPowerProfiles(next);
+    }
+
+    function duplicatePowerProfile(idx) {
+        const src = (root.powerProfilesList || [])[idx];
+        if (!src) return;
+        const copy = Object.assign({}, src);
+        copy.id = "custom-" + Date.now();
+        copy.name = String(src.name || "Profile") + " (Copy)";
+        const next = (root.powerProfilesList || []).slice();
+        next.splice(idx + 1, 0, copy);
+        persistPowerProfiles(next);
+        root.powerExpandedId = copy.id;
+    }
+
+    function deletePowerProfile(idx) {
+        const next = (root.powerProfilesList || []).slice();
+        if (next.length <= 1) return;
+        const removed = next.splice(idx, 1)[0];
+        if (removed && String(root.powerExpandedId) === String(removed.id))
+            root.powerExpandedId = "";
+        persistPowerProfiles(next);
+    }
+
+    function createNewPowerProfile() {
+        const newProf = {
+            id: "custom-" + Date.now(),
+            name: "Custom Profile",
+            enabled: true,
+            matchPowerSource: "battery",
+            matchSystemProfile: "any",
+            matchMaxBatteryPct: 40,
+            videoPolicy: "static-poster",
+            weScenePolicy: "optimize",
+            transitionMode: "drawing-fallback",
+            qualityOverride: "performance",
+            renderScaleOverride: 0.5,
+            disableAutoPrepAI: true,
+            idleOverlayOverride: "always-unmap",
+            sceneMaxDimension: 1280,
+            sceneMaxFps: 24,
+            sceneDisableParticles: true,
+            sceneIdleSeconds: 30
+        };
+        const next = (root.powerProfilesList || []).slice();
+        next.unshift(newProf);
+        persistPowerProfiles(next);
+        root.powerExpandedId = newProf.id;
+    }
+
+    function powerProfileSummary(prof) {
+        if (!prof) return "";
+        const srcMap = { any: "Any power", ac: "AC", battery: "Battery" };
+        const sysMap = { any: "Any mode", "power-saver": "Power Saver", balanced: "Balanced", performance: "Performance" };
+        const pct = (parseInt(String(prof.matchMaxBatteryPct || 0), 10) > 0) ? (" ≤" + prof.matchMaxBatteryPct + "%") : "";
+        return (srcMap[prof.matchPowerSource] || "Any") + " · " + (sysMap[prof.matchSystemProfile] || "Any") + pct
+            + " → Video: " + (prof.videoPolicy || "allow")
+            + " · WE: " + (prof.weScenePolicy || "allow")
+            + " · Trans: " + (prof.transitionMode || "normal");
+    }
+
     function sceneOptConfigPayload() {
         const dimParsed = parseInt(String(root.loadValue("weSceneMaxDimension", "1920")), 10);
         const fpsParsed = parseInt(String(root.loadValue("weSceneMaxFps", "30")), 10);
@@ -1736,6 +1934,417 @@ PluginSettings {
             { label: "Auto (DMS Theme)", value: "theme" },
             { label: "Custom Colors", value: "custom" }
         ]
+    }
+
+    CollapsibleSection {
+        id: powerProfilesSection
+        title: "Power & Performance Profiles"
+        subtitle: "Automatically skip heavy wallpapers and switch to lightweight transitions on battery or power saver"
+        iconName: "battery_saver"
+        expanded: false
+
+        Rectangle {
+            width: parent.width
+            implicitHeight: powerLiveCol.implicitHeight + Theme.spacingM * 2
+            radius: Theme.cornerRadius
+            color: Theme.cardSurface
+            border.width: 1
+            border.color: Theme.outlineMedium
+
+            Column {
+                id: powerLiveCol
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.top: parent.top
+                anchors.margins: Theme.spacingM
+                spacing: 4
+
+                StyledText {
+                    width: parent.width
+                    text: "System: " + (root.hostHasBattery
+                        ? ((root.hostOnBattery ? "On Battery " : "Plugged In ") + root.hostBatteryLevel + "%")
+                        : "No battery detected (AC)")
+                        + " · Profile: " + root.hostSystemPowerProfile
+                    font.pixelSize: Theme.fontSizeSmall
+                    font.weight: Font.Medium
+                    color: Theme.surfaceText
+                    wrapMode: Text.WordWrap
+                }
+
+                StyledText {
+                    width: parent.width
+                    text: "Active Plugin Profile: " + root.matchedPowerProfileName()
+                    font.pixelSize: Theme.fontSizeSmall
+                    color: Theme.primary
+                    wrapMode: Text.WordWrap
+                }
+            }
+        }
+
+        ToggleSetting {
+            settingKey: "powerProfilesEnabled"
+            label: "Enable Automatic Power Profiles"
+            description: "Evaluates profiles top-to-bottom using live UPower/BatteryService and PowerProfileWatcher signals (zero polling)."
+            defaultValue: true
+        }
+
+        SelectionSetting {
+            settingKey: "powerProfileOverride"
+            label: "Profile Selection"
+            description: "Leave on Automatic to follow laptop power state, or force a profile manually."
+            defaultValue: ""
+            options: root.powerOverrideOptions()
+        }
+
+        ToggleSetting {
+            settingKey: "powerRestoreWallpaperOnAC"
+            label: "Restore Animated Wallpaper on AC Reconnect"
+            description: "When returning to a profile that allows videos/scenes, restores the wallpaper that was skipped on battery (unless you manually picked another)."
+            defaultValue: true
+        }
+
+        Flow {
+            width: parent.width
+            spacing: Theme.spacingS
+
+            DCommon.DButton {
+                text: "New Profile"
+                iconName: "add"
+                variant: "filled"
+                onClicked: root.createNewPowerProfile()
+            }
+
+            DCommon.DButton {
+                text: "Reset Default Profiles"
+                iconName: "restart_alt"
+                variant: "outlined"
+                onClicked: root.persistPowerProfiles(root.defaultPowerProfiles())
+            }
+        }
+
+        Repeater {
+            model: root.powerProfilesList
+
+            delegate: Rectangle {
+                id: profCard
+                required property var modelData
+                required property int index
+                readonly property bool isExpanded: root.powerExpandedId === String(modelData.id || "")
+
+                width: parent ? parent.width : 400
+                implicitHeight: profCol.implicitHeight + Theme.spacingS * 2
+                radius: Math.max(6, Theme.cornerRadius - 2)
+                color: isExpanded ? Theme.surfaceContainerHigh : Theme.surfaceContainer
+                border.width: 1
+                border.color: (modelData.enabled !== false) ? Theme.outlineMedium : Theme.surfaceContainerHighest
+
+                Column {
+                    id: profCol
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.top: parent.top
+                    anchors.margins: Theme.spacingS
+                    spacing: Theme.spacingS
+
+                    Row {
+                        width: parent.width
+                        spacing: Theme.spacingXS
+
+                        DCommon.DToggle {
+                            anchors.verticalCenter: parent.verticalCenter
+                            checked: profCard.modelData.enabled !== false
+                            onToggled: checked => root.updatePowerProfileField(profCard.index, "enabled", checked)
+                        }
+
+                        Column {
+                            width: Math.max(80, parent.width - 210)
+                            anchors.verticalCenter: parent.verticalCenter
+                            spacing: 2
+
+                            StyledText {
+                                width: parent.width
+                                text: String(profCard.modelData.name || profCard.modelData.id || "Profile")
+                                font.pixelSize: Theme.fontSizeSmall
+                                font.weight: Font.Medium
+                                color: Theme.surfaceText
+                                elide: Text.ElideRight
+                            }
+
+                            StyledText {
+                                width: parent.width
+                                text: root.powerProfileSummary(profCard.modelData)
+                                font.pixelSize: Math.max(10, Theme.fontSizeSmall - 1)
+                                color: Theme.surfaceVariantText
+                                elide: Text.ElideRight
+                            }
+                        }
+
+                        DCommon.DActionButton {
+                            iconName: "arrow_upward"
+                            tooltipText: "Higher priority"
+                            enabled: profCard.index > 0
+                            onClicked: root.movePowerProfile(profCard.index, -1)
+                        }
+
+                        DCommon.DActionButton {
+                            iconName: "arrow_downward"
+                            tooltipText: "Lower priority"
+                            enabled: profCard.index < root.powerProfilesList.length - 1
+                            onClicked: root.movePowerProfile(profCard.index, 1)
+                        }
+
+                        DCommon.DActionButton {
+                            iconName: profCard.isExpanded ? "expand_less" : "edit"
+                            tooltipText: profCard.isExpanded ? "Collapse" : "Edit profile"
+                            onClicked: root.powerExpandedId = profCard.isExpanded ? "" : String(profCard.modelData.id || "")
+                        }
+                    }
+
+                    Column {
+                        width: parent.width
+                        visible: profCard.isExpanded
+                        spacing: Theme.spacingS
+
+                        DCommon.DTextField {
+                            width: parent.width
+                            text: String(profCard.modelData.name || "")
+                            placeholderText: "Profile name"
+                            onEditingFinished: root.updatePowerProfileField(profCard.index, "name", text.trim() || "Profile")
+                        }
+
+                        StyledText { width: parent.width; text: "Power Source Trigger"; font.pixelSize: Theme.fontSizeSmall; color: Theme.surfaceVariantText }
+                        Flow {
+                            width: parent.width; spacing: Theme.spacingXS
+                            Repeater {
+                                model: [{ label: "Any", value: "any" }, { label: "Plugged In (AC)", value: "ac" }, { label: "On Battery", value: "battery" }]
+                                delegate: DCommon.DButton {
+                                    required property var modelData
+                                    text: modelData.label
+                                    variant: String(profCard.modelData.matchPowerSource || "any") === modelData.value ? "filled" : "outlined"
+                                    buttonHeight: 26; horizontalPadding: Theme.spacingS; minimumWidth: 0
+                                    onClicked: root.updatePowerProfileField(profCard.index, "matchPowerSource", modelData.value)
+                                }
+                            }
+                        }
+
+                        StyledText { width: parent.width; text: "System Power Profile Trigger"; font.pixelSize: Theme.fontSizeSmall; color: Theme.surfaceVariantText }
+                        Flow {
+                            width: parent.width; spacing: Theme.spacingXS
+                            Repeater {
+                                model: [
+                                    { label: "Any", value: "any" },
+                                    { label: "Power Saver", value: "power-saver" },
+                                    { label: "Balanced", value: "balanced" },
+                                    { label: "Performance", value: "performance" }
+                                ]
+                                delegate: DCommon.DButton {
+                                    required property var modelData
+                                    text: modelData.label
+                                    variant: String(profCard.modelData.matchSystemProfile || "any") === modelData.value ? "filled" : "outlined"
+                                    buttonHeight: 26; horizontalPadding: Theme.spacingS; minimumWidth: 0
+                                    onClicked: root.updatePowerProfileField(profCard.index, "matchSystemProfile", modelData.value)
+                                }
+                            }
+                        }
+
+                        StyledText { width: parent.width; text: "Battery Level Threshold"; font.pixelSize: Theme.fontSizeSmall; color: Theme.surfaceVariantText }
+                        Flow {
+                            width: parent.width; spacing: Theme.spacingXS
+                            Repeater {
+                                model: [
+                                    { label: "Any %", value: 0 },
+                                    { label: "≤ 80%", value: 80 },
+                                    { label: "≤ 50%", value: 50 },
+                                    { label: "≤ 30%", value: 30 },
+                                    { label: "≤ 20%", value: 20 }
+                                ]
+                                delegate: DCommon.DButton {
+                                    required property var modelData
+                                    text: modelData.label
+                                    variant: Number(profCard.modelData.matchMaxBatteryPct || 0) === modelData.value ? "filled" : "outlined"
+                                    buttonHeight: 26; horizontalPadding: Theme.spacingS; minimumWidth: 0
+                                    onClicked: root.updatePowerProfileField(profCard.index, "matchMaxBatteryPct", modelData.value)
+                                }
+                            }
+                        }
+
+                        StyledText { width: parent.width; text: "Video Wallpapers"; font.pixelSize: Theme.fontSizeSmall; color: Theme.surfaceVariantText }
+                        Flow {
+                            width: parent.width; spacing: Theme.spacingXS
+                            Repeater {
+                                model: [
+                                    { label: "Allow", value: "allow" },
+                                    { label: "Static Poster", value: "static-poster" },
+                                    { label: "Skip to Static", value: "skip" }
+                                ]
+                                delegate: DCommon.DButton {
+                                    required property var modelData
+                                    text: modelData.label
+                                    variant: String(profCard.modelData.videoPolicy || "allow") === modelData.value ? "filled" : "outlined"
+                                    buttonHeight: 26; horizontalPadding: Theme.spacingS; minimumWidth: 0
+                                    onClicked: root.updatePowerProfileField(profCard.index, "videoPolicy", modelData.value)
+                                }
+                            }
+                        }
+
+                        StyledText { width: parent.width; text: "Wallpaper Engine Scenes"; font.pixelSize: Theme.fontSizeSmall; color: Theme.surfaceVariantText }
+                        Flow {
+                            width: parent.width; spacing: Theme.spacingXS
+                            Repeater {
+                                model: [
+                                    { label: "Allow", value: "allow" },
+                                    { label: "Optimize Caps", value: "optimize" },
+                                    { label: "Static Bridge (Stop)", value: "static-bridge" },
+                                    { label: "Skip to Static", value: "skip" }
+                                ]
+                                delegate: DCommon.DButton {
+                                    required property var modelData
+                                    text: modelData.label
+                                    variant: String(profCard.modelData.weScenePolicy || "allow") === modelData.value ? "filled" : "outlined"
+                                    buttonHeight: 26; horizontalPadding: Theme.spacingS; minimumWidth: 0
+                                    onClicked: root.updatePowerProfileField(profCard.index, "weScenePolicy", modelData.value)
+                                }
+                            }
+                        }
+
+                        Column {
+                            width: parent.width
+                            visible: String(profCard.modelData.weScenePolicy || "allow") === "optimize"
+                            spacing: Theme.spacingXS
+
+                            StyledText { width: parent.width; text: "WE Optimize Caps (Max Res / FPS / Idle)"; font.pixelSize: Theme.fontSizeSmall; color: Theme.surfaceVariantText }
+                            Flow {
+                                width: parent.width; spacing: Theme.spacingXS
+                                Repeater {
+                                    model: [{ label: "720p", value: 1280 }, { label: "1080p", value: 1920 }]
+                                    delegate: DCommon.DButton {
+                                        required property var modelData
+                                        text: modelData.label
+                                        variant: Number(profCard.modelData.sceneMaxDimension || 0) === modelData.value ? "filled" : "outlined"
+                                        buttonHeight: 24; horizontalPadding: Theme.spacingS; minimumWidth: 0
+                                        onClicked: root.updatePowerProfileField(profCard.index, "sceneMaxDimension", modelData.value)
+                                    }
+                                }
+                                Repeater {
+                                    model: [{ label: "15 FPS", value: 15 }, { label: "24 FPS", value: 24 }, { label: "30 FPS", value: 30 }]
+                                    delegate: DCommon.DButton {
+                                        required property var modelData
+                                        text: modelData.label
+                                        variant: Number(profCard.modelData.sceneMaxFps || 0) === modelData.value ? "filled" : "outlined"
+                                        buttonHeight: 24; horizontalPadding: Theme.spacingS; minimumWidth: 0
+                                        onClicked: root.updatePowerProfileField(profCard.index, "sceneMaxFps", modelData.value)
+                                    }
+                                }
+                            }
+                            DCommon.DToggle {
+                                width: parent.width
+                                text: "Disable particles in Optimize mode"
+                                checked: !!profCard.modelData.sceneDisableParticles
+                                onToggled: checked => root.updatePowerProfileField(profCard.index, "sceneDisableParticles", checked)
+                            }
+                        }
+
+                        StyledText { width: parent.width; text: "Transitions"; font.pixelSize: Theme.fontSizeSmall; color: Theme.surfaceVariantText }
+                        Flow {
+                            width: parent.width; spacing: Theme.spacingXS
+                            Repeater {
+                                model: [
+                                    { label: "Normal", value: "normal" },
+                                    { label: "Light Crossfade (Drawing Fallback)", value: "drawing-fallback" },
+                                    { label: "Disabled (Instant)", value: "none" }
+                                ]
+                                delegate: DCommon.DButton {
+                                    required property var modelData
+                                    text: modelData.label
+                                    variant: String(profCard.modelData.transitionMode || "normal") === modelData.value ? "filled" : "outlined"
+                                    buttonHeight: 26; horizontalPadding: Theme.spacingS; minimumWidth: 0
+                                    onClicked: root.updatePowerProfileField(profCard.index, "transitionMode", modelData.value)
+                                }
+                            }
+                        }
+
+                        StyledText { width: parent.width; text: "Quality & Render Scale"; font.pixelSize: Theme.fontSizeSmall; color: Theme.surfaceVariantText }
+                        Flow {
+                            width: parent.width; spacing: Theme.spacingXS
+                            Repeater {
+                                model: [
+                                    { label: "Inherit", value: "inherit" },
+                                    { label: "Balanced", value: "balanced" },
+                                    { label: "Performance", value: "performance" }
+                                ]
+                                delegate: DCommon.DButton {
+                                    required property var modelData
+                                    text: modelData.label
+                                    variant: String(profCard.modelData.qualityOverride || "inherit") === modelData.value ? "filled" : "outlined"
+                                    buttonHeight: 26; horizontalPadding: Theme.spacingS; minimumWidth: 0
+                                    onClicked: root.updatePowerProfileField(profCard.index, "qualityOverride", modelData.value)
+                                }
+                            }
+                            Repeater {
+                                model: [{ label: "Inherit Scale", value: 0 }, { label: "0.5x", value: 0.5 }, { label: "0.75x", value: 0.75 }, { label: "1.0x", value: 1.0 }]
+                                delegate: DCommon.DButton {
+                                    required property var modelData
+                                    text: modelData.label
+                                    variant: Number(profCard.modelData.renderScaleOverride || 0) === modelData.value ? "filled" : "outlined"
+                                    buttonHeight: 26; horizontalPadding: Theme.spacingS; minimumWidth: 0
+                                    onClicked: root.updatePowerProfileField(profCard.index, "renderScaleOverride", modelData.value)
+                                }
+                            }
+                        }
+
+                        DCommon.DToggle {
+                            width: parent.width
+                            text: "Pause AI Auto-Preparation (dms-draw-prep)"
+                            checked: !!profCard.modelData.disableAutoPrepAI
+                            onToggled: checked => root.updatePowerProfileField(profCard.index, "disableAutoPrepAI", checked)
+                        }
+
+                        StyledText { width: parent.width; text: "Idle Overlay Surface"; font.pixelSize: Theme.fontSizeSmall; color: Theme.surfaceVariantText }
+                        Flow {
+                            width: parent.width; spacing: Theme.spacingXS
+                            Repeater {
+                                model: [
+                                    { label: "Inherit", value: "inherit" },
+                                    { label: "Always Unmap", value: "always-unmap" },
+                                    { label: "Unmap Animated", value: "unmap-on-animated" },
+                                    { label: "Mapped", value: "mapped" }
+                                ]
+                                delegate: DCommon.DButton {
+                                    required property var modelData
+                                    text: modelData.label
+                                    variant: String(profCard.modelData.idleOverlayOverride || "inherit") === modelData.value ? "filled" : "outlined"
+                                    buttonHeight: 26; horizontalPadding: Theme.spacingS; minimumWidth: 0
+                                    onClicked: root.updatePowerProfileField(profCard.index, "idleOverlayOverride", modelData.value)
+                                }
+                            }
+                        }
+
+                        Flow {
+                            width: parent.width
+                            spacing: Theme.spacingS
+
+                            DCommon.DButton {
+                                text: "Duplicate"
+                                iconName: "content_copy"
+                                variant: "tonal"
+                                buttonHeight: 26
+                                onClicked: root.duplicatePowerProfile(profCard.index)
+                            }
+
+                            DCommon.DButton {
+                                text: "Delete"
+                                iconName: "delete"
+                                variant: "tonal"
+                                danger: true
+                                buttonHeight: 26
+                                enabled: root.powerProfilesList.length > 1
+                                onClicked: root.deletePowerProfile(profCard.index)
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     component CollapsibleSection: Rectangle {

@@ -16,9 +16,170 @@ PluginComponent {
     property real slatCount: pluginData.slatCount || 12.0
     property bool useStudioPresetDuration: pluginData.useStudioPresetDuration !== undefined ? pluginData.useStudioPresetDuration : true
     property string shaderQuality: pluginData.shaderQuality || "balanced"
-    readonly property bool useFastIBL: shaderQuality !== "high"
     property real renderScale: pluginData.renderScale !== undefined ? (Number(pluginData.renderScale) || 1.0) : 1.0
     property string studioColorMode: pluginData.studioColorMode || "original"
+
+    // Reactive power & performance profiles (zero polling)
+    property bool powerProfilesEnabled: pluginData.powerProfilesEnabled !== undefined ? pluginData.powerProfilesEnabled : true
+    property string powerProfileOverride: pluginData.powerProfileOverride || ""
+    property bool powerRestoreWallpaperOnAC: pluginData.powerRestoreWallpaperOnAC !== undefined ? pluginData.powerRestoreWallpaperOnAC : true
+    readonly property bool systemHasBattery: typeof BatteryService !== "undefined" && !!BatteryService.batteryAvailable
+    readonly property bool systemOnBattery: systemHasBattery && !BatteryService.isPluggedIn
+    readonly property int systemBatteryLevel: systemHasBattery ? Math.round(BatteryService.batteryLevel || 0) : 100
+    readonly property string systemPowerProfileSlug: (typeof PowerProfileWatcher !== "undefined" && PowerProfileWatcher.available && typeof PowerProfileWatcher.profileSlug === "function")
+        ? String(PowerProfileWatcher.profileSlug(PowerProfileWatcher.currentProfile) || "unknown")
+        : "unknown"
+
+    function defaultPowerProfiles() {
+        return [
+            {
+                id: "battery-saver",
+                name: "Power Saver (Battery)",
+                enabled: true,
+                matchPowerSource: "battery",
+                matchSystemProfile: "power-saver",
+                matchMaxBatteryPct: 0,
+                videoPolicy: "skip",
+                weScenePolicy: "skip",
+                transitionMode: "drawing-fallback",
+                qualityOverride: "performance",
+                renderScaleOverride: 0.5,
+                disableAutoPrepAI: true,
+                idleOverlayOverride: "always-unmap",
+                sceneMaxDimension: 1280,
+                sceneMaxFps: 24,
+                sceneDisableParticles: true,
+                sceneIdleSeconds: 30
+            },
+            {
+                id: "battery-balanced",
+                name: "On Battery",
+                enabled: true,
+                matchPowerSource: "battery",
+                matchSystemProfile: "any",
+                matchMaxBatteryPct: 0,
+                videoPolicy: "static-poster",
+                weScenePolicy: "optimize",
+                transitionMode: "normal",
+                qualityOverride: "performance",
+                renderScaleOverride: 0.5,
+                disableAutoPrepAI: true,
+                idleOverlayOverride: "unmap-on-animated",
+                sceneMaxDimension: 1280,
+                sceneMaxFps: 24,
+                sceneDisableParticles: true,
+                sceneIdleSeconds: 30
+            },
+            {
+                id: "ac-normal",
+                name: "Plugged In (Normal)",
+                enabled: true,
+                matchPowerSource: "ac",
+                matchSystemProfile: "any",
+                matchMaxBatteryPct: 0,
+                videoPolicy: "allow",
+                weScenePolicy: "allow",
+                transitionMode: "normal",
+                qualityOverride: "inherit",
+                renderScaleOverride: 0,
+                disableAutoPrepAI: false,
+                idleOverlayOverride: "inherit",
+                sceneMaxDimension: 0,
+                sceneMaxFps: 0,
+                sceneDisableParticles: false,
+                sceneIdleSeconds: 0
+            }
+        ];
+    }
+
+    function matchesPowerProfile(prof) {
+        if (!prof || prof.enabled === false)
+            return false;
+        const src = String(prof.matchPowerSource || "any").toLowerCase();
+        if (src === "battery" && !root.systemOnBattery)
+            return false;
+        if (src === "ac" && root.systemOnBattery)
+            return false;
+        const sysP = String(prof.matchSystemProfile || "any").toLowerCase();
+        if (sysP !== "any" && root.systemPowerProfileSlug !== sysP)
+            return false;
+        const maxPct = parseInt(String(prof.matchMaxBatteryPct || 0), 10);
+        if (!isNaN(maxPct) && maxPct > 0) {
+            if (!root.systemHasBattery || root.systemBatteryLevel > maxPct)
+                return false;
+        }
+        return true;
+    }
+
+    readonly property var configuredPowerProfiles: (Array.isArray(pluginData.powerProfiles) && pluginData.powerProfiles.length > 0)
+        ? pluginData.powerProfiles
+        : defaultPowerProfiles()
+
+    readonly property var activePowerProfile: {
+        if (!root.powerProfilesEnabled)
+            return null;
+        const list = root.configuredPowerProfiles;
+        if (root.powerProfileOverride && root.powerProfileOverride !== "") {
+            for (let i = 0; i < list.length; i++) {
+                if (list[i] && String(list[i].id || "") === root.powerProfileOverride)
+                    return list[i];
+            }
+        }
+        for (let i = 0; i < list.length; i++) {
+            if (matchesPowerProfile(list[i]))
+                return list[i];
+        }
+        return null;
+    }
+
+    readonly property string effectiveShaderQuality: {
+        const q = (activePowerProfile && activePowerProfile.qualityOverride) ? String(activePowerProfile.qualityOverride) : "inherit";
+        if (q === "performance") return "fast";
+        if (q === "balanced") return "balanced";
+        return shaderQuality;
+    }
+    readonly property bool useFastIBL: effectiveShaderQuality !== "high"
+    readonly property real effectiveRenderScale: {
+        const ov = (activePowerProfile && activePowerProfile.renderScaleOverride !== undefined)
+            ? Number(activePowerProfile.renderScaleOverride)
+            : 0;
+        if (!isNaN(ov) && ov > 0)
+            return Math.min(renderScale, ov);
+        return renderScale;
+    }
+    readonly property bool effectiveAutoProcessAI: autoProcessAI && !(activePowerProfile && activePowerProfile.disableAutoPrepAI)
+    readonly property string effectiveTransitionMode: (activePowerProfile && activePowerProfile.transitionMode)
+        ? String(activePowerProfile.transitionMode)
+        : "normal"
+    readonly property string effectiveVideoPolicy: (activePowerProfile && activePowerProfile.videoPolicy)
+        ? String(activePowerProfile.videoPolicy)
+        : "allow"
+    readonly property string effectiveWeScenePolicy: (activePowerProfile && activePowerProfile.weScenePolicy)
+        ? String(activePowerProfile.weScenePolicy)
+        : "allow"
+    readonly property var powerSceneCap: {
+        if (effectiveWeScenePolicy !== "optimize" || !activePowerProfile)
+            return null;
+        const cap = { effect_preset: "low" };
+        const dim = parseInt(String(activePowerProfile.sceneMaxDimension || 0), 10);
+        if (!isNaN(dim) && dim > 0) cap.max_dimension = dim;
+        const fps = parseInt(String(activePowerProfile.sceneMaxFps || 0), 10);
+        if (!isNaN(fps) && fps > 0) cap.fps = fps;
+        if (activePowerProfile.sceneDisableParticles) cap.disable_particles = true;
+        const idle = parseInt(String(activePowerProfile.sceneIdleSeconds || 0), 10);
+        if (!isNaN(idle) && idle > 0) cap.idle_seconds = idle;
+        return cap;
+    }
+    readonly property string activePowerProfileKey: activePowerProfile
+        ? (String(activePowerProfile.id || "") + "|" + effectiveVideoPolicy + "|" + effectiveWeScenePolicy + "|" + effectiveTransitionMode + "|" + JSON.stringify(powerSceneCap || {}))
+        : "none"
+    property string _lastAppliedPowerProfileKey: ""
+    property bool _powerProfileInitialized: false
+    property var _savedAnimatedBeforePower: ({})
+    property var _powerSkipGuard: ({})
+    property var _staticSkipQueue: []
+    property var _staticSkipCurrent: null
+    property bool _staticSkipToastShown: false
 
     readonly property color themeAccentRich: Theme.isLightMode ? Theme.primary : (Theme.inversePrimary || Theme.primary)
     readonly property color themeAccentSoft: Theme.isLightMode ? Theme.primaryContainer : Theme.primary
@@ -79,7 +240,10 @@ PluginComponent {
     property string renderLayer: pluginData.renderLayer || "background"
     property bool blurOnOverview: pluginData.blurOnOverview !== undefined ? pluginData.blurOnOverview : true
     property string idleOverlayMode: pluginData.idleOverlayMode || "unmap-on-animated"
-    readonly property string effectiveIdleOverlayMode: idleOverlayMode
+    readonly property string effectiveIdleOverlayMode: {
+        const ov = (activePowerProfile && activePowerProfile.idleOverlayOverride) ? String(activePowerProfile.idleOverlayOverride) : "inherit";
+        return (ov && ov !== "inherit") ? ov : idleOverlayMode;
+    }
     property string sandDensity: pluginData.sandDensity || "medium"
 
     readonly property var validEffectIds: [
@@ -301,7 +465,6 @@ PluginComponent {
     property real weSceneOptNonce: pluginData.weSceneOptNonce !== undefined ? pluginData.weSceneOptNonce : 0.0
     property real lastWeSceneOptNonce: 0.0
     property bool _weSceneOptNonceInitialized: false
-    readonly property var powerSceneCap: null
     readonly property bool skwdPaperActiveMode: root.weEnabled || root.videoPlaybackBackend === "skwd-paper"
     readonly property bool canPreloadWeUnderTransition: root.enabled && root.skwdPaperActiveMode && (
         (CompositorService.isNiri && root.renderLayer === "background" && root.wePaperLayer === "background")
@@ -410,6 +573,231 @@ PluginComponent {
         _downloaderNonceInitialized = true;
         lastWeSceneOptNonce = weSceneOptNonce;
         _weSceneOptNonceInitialized = true;
+        _lastAppliedPowerProfileKey = activePowerProfileKey;
+        _powerProfileInitialized = true;
+    }
+
+    onActivePowerProfileKeyChanged: {
+        if (!_powerProfileInitialized) {
+            _lastAppliedPowerProfileKey = activePowerProfileKey;
+            return;
+        }
+        if (activePowerProfileKey === _lastAppliedPowerProfileKey)
+            return;
+        _lastAppliedPowerProfileKey = activePowerProfileKey;
+        applyActivePowerProfileToAllScreens();
+    }
+
+    function applyActivePowerProfileToAllScreens() {
+        if (!root.enabled)
+            return;
+        let restoredAny = false;
+        const savedMap = Object.assign({}, root._savedAnimatedBeforePower);
+        const restoredScreens = {};
+        if (root.powerRestoreWallpaperOnAC) {
+            const keys = Object.keys(savedMap);
+            for (let i = 0; i < keys.length; i++) {
+                const scrName = keys[i];
+                const rec = savedMap[scrName];
+                if (!rec || !rec.originalPath)
+                    continue;
+                const canRestoreWe = rec.kind === "we" && (root.effectiveWeScenePolicy === "allow" || root.effectiveWeScenePolicy === "optimize");
+                const canRestoreVideo = rec.kind === "video" && root.effectiveVideoPolicy === "allow";
+                if (!canRestoreWe && !canRestoreVideo)
+                    continue;
+                const rawCur = SessionData.getMonitorWallpaper(scrName) || SessionData.wallpaperPath || "";
+                if (!rec.substitutedPath || rawCur === rec.substitutedPath) {
+                    delete savedMap[scrName];
+                    restoredScreens[scrName] = true;
+                    restoredAny = true;
+                    root._applyBridgeBypass = false;
+                    root.applyWallpaperWithCover(rec.originalPath, scrName);
+                } else {
+                    delete savedMap[scrName];
+                }
+            }
+            if (restoredAny) {
+                root._savedAnimatedBeforePower = savedMap;
+            }
+        }
+        const screens = Quickshell.screens || [];
+        for (let i = 0; i < screens.length; i++) {
+            const scr = screens[i];
+            if (!scr || !scr.name || restoredScreens[scr.name])
+                continue;
+            const raw = SessionData.getMonitorWallpaper(scr.name) || SessionData.wallpaperPath || "";
+            const img = resolveScreenWallpaper(scr.name);
+            enforcePowerPolicyForScreen(scr.name, raw, img);
+        }
+        if ((root.effectiveWeScenePolicy === "allow" || root.effectiveWeScenePolicy === "optimize")
+                && (Object.keys(root.activeWeMonitors).length > 0 || Object.keys(root.activeVideoMonitors).length > 0)) {
+            reapplyActiveWeScenes();
+        }
+    }
+
+    function recordSavedAnimated(screenName, originalPath, substitutedPath, kind) {
+        if (!screenName || !originalPath)
+            return;
+        const map = Object.assign({}, root._savedAnimatedBeforePower);
+        const existing = map[screenName];
+        map[screenName] = {
+            originalPath: (existing && existing.originalPath && existing.substitutedPath === originalPath)
+                ? existing.originalPath
+                : originalPath,
+            substitutedPath: substitutedPath || "",
+            kind: kind
+        };
+        root._savedAnimatedBeforePower = map;
+    }
+
+    function enforcePowerPolicyForScreen(screenName, rawPath, imagePath) {
+        if (!root.enabled || !screenName)
+            return false;
+        const candidate = imagePath || rawPath || "";
+        const weId = extractWeBridgeId(candidate) || extractWeBridgeId(rawPath);
+        if (weId !== "") {
+            if (root.effectiveWeScenePolicy === "skip") {
+                stopWeOnScreen(screenName);
+                recordSavedAnimated(screenName, rawPath || candidate, "", "we");
+                skipToNextStaticWallpaper(screenName, rawPath || candidate, "we");
+                return true;
+            }
+            if (root.effectiveWeScenePolicy === "static-bridge") {
+                stopWeOnScreen(screenName);
+                return true;
+            }
+            if (root.weEnabled && root.activeWeMonitors[screenName] !== weId) {
+                syncWeForScreen(screenName, candidate);
+            }
+            return false;
+        }
+        const vidId = extractVideoBridgeId(candidate) || extractVideoBridgeId(rawPath);
+        const isRawVideo = isVideoPath(rawPath);
+        if (isRawVideo || vidId !== "") {
+            if (root.effectiveVideoPolicy === "skip") {
+                stopWeOnScreen(screenName);
+                recordSavedAnimated(screenName, rawPath || candidate, "", "video");
+                skipToNextStaticWallpaper(screenName, rawPath || candidate, "video");
+                return true;
+            }
+            if (root.effectiveVideoPolicy === "static-poster") {
+                stopWeOnScreen(screenName);
+                if (isRawVideo && !root._videoBridgeFailedPaths[stripFileScheme(rawPath)]) {
+                    requestVideoBridge(rawPath, screenName, true, true);
+                }
+                return true;
+            }
+            if (root.videoPlaybackBackend === "skwd-paper" && vidId !== "" && root.activeVideoMonitors[screenName] !== vidId) {
+                syncVideoForScreen(screenName, candidate);
+            }
+        }
+        return false;
+    }
+
+    function skipToNextStaticWallpaper(screenName, currentPath, kind) {
+        const now = Date.now();
+        const guard = Object.assign({}, root._powerSkipGuard);
+        const entry = guard[screenName] || { count: 0, lastTs: 0, lastSkipped: "" };
+        if (now - entry.lastTs > 5000) {
+            entry.count = 0;
+        }
+        if ((entry.lastSkipped === currentPath && now - entry.lastTs < 1500) || entry.count >= 3) {
+            console.warn("DmsSkwdTransitions power skip guard tripped on", screenName, "- keeping static bridge/poster");
+            return;
+        }
+        entry.count += 1;
+        entry.lastTs = now;
+        entry.lastSkipped = currentPath;
+        guard[screenName] = entry;
+        root._powerSkipGuard = guard;
+
+        const clean = stripFileScheme(currentPath);
+        let folder = "";
+        const slashIdx = clean.lastIndexOf("/");
+        if (slashIdx > 0) {
+            folder = clean.substring(0, slashIdx);
+        }
+        if (!folder || folder.indexOf("/video-bridges") >= 0) {
+            folder = String(pluginData.downloadFolder || pluginData.wallpapersFolder || SessionData.wallpaperCyclingFolderPath || "");
+        }
+        const q = root._staticSkipQueue.filter(e => e.screenName !== screenName);
+        q.push({
+            screenName: screenName,
+            currentPath: currentPath,
+            folder: folder,
+            recursive: !!SessionData.wallpaperCyclingRecursive,
+            kind: kind
+        });
+        root._staticSkipQueue = q;
+        drainStaticSkipQueue();
+    }
+
+    function drainStaticSkipQueue() {
+        if (staticSkipProc.running || root._staticSkipQueue.length === 0)
+            return;
+        const q = root._staticSkipQueue.slice();
+        const req = q.shift();
+        root._staticSkipQueue = q;
+        root._staticSkipCurrent = req;
+        staticSkipProc.running = true;
+    }
+
+    Process {
+        id: staticSkipProc
+        command: ["python3", root.downloaderScriptPath]
+        stdinEnabled: true
+
+        onStarted: {
+            if (root._staticSkipCurrent) {
+                write(JSON.stringify({
+                    action: "list_static_wallpapers",
+                    folder: root._staticSkipCurrent.folder || "",
+                    recursive: !!root._staticSkipCurrent.recursive
+                }) + "\n");
+            }
+        }
+
+        stdout: StdioCollector {
+            onStreamFinished: {
+                const req = root._staticSkipCurrent;
+                const lines = text.trim().split("\n").filter(l => l.trim() !== "");
+                if (!req || lines.length === 0)
+                    return;
+                try {
+                    const data = JSON.parse(lines[lines.length - 1]);
+                    if (data.type !== "static_wallpapers" || !Array.isArray(data.files))
+                        return;
+                    const files = data.files;
+                    if (files.length === 0) {
+                        if (!root._staticSkipToastShown && typeof ToastService !== "undefined" && typeof ToastService.showInfo === "function") {
+                            root._staticSkipToastShown = true;
+                            ToastService.showInfo("Power Saver", "No static wallpapers found in folder; keeping static bridge/poster.");
+                        }
+                        if (req.kind === "video" && root.isVideoPath(req.currentPath)) {
+                            root.requestVideoBridge(req.currentPath, req.screenName, true, true);
+                        }
+                        return;
+                    }
+                    root._staticSkipToastShown = false;
+                    let picked = files[0];
+                    if (SessionData.wallpaperCyclingRandom && files.length > 1) {
+                        picked = files[Math.floor(Math.random() * files.length)];
+                    } else if (files.length > 1) {
+                        const idx = files.indexOf(root.stripFileScheme(req.currentPath));
+                        picked = files[(idx >= 0 ? idx + 1 : 0) % files.length];
+                    }
+                    root.recordSavedAnimated(req.screenName, req.currentPath, picked, req.kind);
+                    root.applyWallpaperWithCover(picked, req.screenName);
+                } catch (e) {
+                    console.warn("DmsSkwdTransitions static skip: invalid response");
+                }
+            }
+        }
+
+        onExited: {
+            root._staticSkipCurrent = null;
+            Qt.callLater(() => root.drainStaticSkipQueue());
+        }
     }
 
     Component.onDestruction: {
@@ -564,14 +952,14 @@ PluginComponent {
         root.activeVideoMonitors = updated;
     }
 
-    function requestVideoBridge(videoPath, screenName, applyToDms) {
+    function requestVideoBridge(videoPath, screenName, applyToDms, saveForPowerRestore) {
         const clean = stripFileScheme(videoPath);
         if (!clean || !root.isVideoPath(clean))
             return;
         if (root._videoBridgeFailedPaths[clean])
             return;
         const nextQueue = root._videoBridgeQueue.filter(e => !(e.screenName === screenName && e.videoPath === clean));
-        nextQueue.push({ videoPath: clean, screenName: screenName || "", applyToDms: !!applyToDms });
+        nextQueue.push({ videoPath: clean, screenName: screenName || "", applyToDms: !!applyToDms, saveForPowerRestore: !!saveForPowerRestore });
         root._videoBridgeQueue = nextQueue;
         drainVideoBridgeQueue();
     }
@@ -590,7 +978,7 @@ PluginComponent {
         if (!screenName)
             return;
         const vidId = extractVideoBridgeId(wallpaperPath);
-        if (vidId !== "" && root.enabled && root.videoPlaybackBackend === "skwd-paper") {
+        if (vidId !== "" && root.enabled && root.videoPlaybackBackend === "skwd-paper" && root.effectiveVideoPolicy === "allow") {
             setActiveWeMonitor(screenName, "");
             setActiveVideoMonitor(screenName, vidId);
             const payload = {
@@ -647,6 +1035,9 @@ PluginComponent {
                 try {
                     const res = JSON.parse(lines[lines.length - 1]);
                     if (res.type === "video_bridge" && res.bridge_path) {
+                        if (req.saveForPowerRestore && req.screenName) {
+                            root.recordSavedAnimated(req.screenName, req.videoPath, String(res.bridge_path), "video");
+                        }
                         if (req.applyToDms) {
                             root._applyBridgeBypass = true;
                             root.applyWallpaperWithCover(String(res.bridge_path), req.screenName);
@@ -766,7 +1157,7 @@ PluginComponent {
     function syncWeForScreen(screenName, wallpaperPath) {
         if (!screenName) return;
         const weId = extractWeBridgeId(wallpaperPath);
-        if (weId !== "" && root.enabled && root.weEnabled) {
+        if (weId !== "" && root.enabled && root.weEnabled && (root.effectiveWeScenePolicy === "allow" || root.effectiveWeScenePolicy === "optimize")) {
             setActiveWeMonitor(screenName, weId);
             const payload = {
                 action: "we_control",
@@ -1142,8 +1533,8 @@ PluginComponent {
                 property string activeEffect: root.selectedEffects[0] || "slat-turn"
                 property string lastPickedEffect: ""
                 readonly property bool activeNeedsStudioEnv: !root.useFastIBL && root.needsStudioEnv(activeEffect)
-                readonly property int renderW: Math.max(1, Math.round(modelData.width * root.renderScale))
-                readonly property int renderH: Math.max(1, Math.round(modelData.height * root.renderScale))
+                readonly property int renderW: Math.max(1, Math.round(modelData.width * root.effectiveRenderScale))
+                readonly property int renderH: Math.max(1, Math.round(modelData.height * root.effectiveRenderScale))
                 property real transitionProgress: 0.0
                 property bool isTransitioning: false
                 property bool isPreparing: false
@@ -1571,14 +1962,21 @@ PluginComponent {
                     if (!nextPath || nextPath.startsWith("#") || root.isVideoPath(nextPath)) return;
 
                     if (screenOccludedByFullscreen) {
-                        if (root.autoProcessAI && !isPreview) {
+                        if (root.effectiveAutoProcessAI && !isPreview) {
                             root.enqueuePrep(nextPath);
                         }
                         lastWallpaper = nextPath;
                         targetWallpaper = nextPath;
-                        if (root.enabled && root.weEnabled) {
+                        if (root.enabled && root.weEnabled && (root.effectiveWeScenePolicy === "allow" || root.effectiveWeScenePolicy === "optimize")) {
                             root.syncWeForScreen(modelData.name, nextPath);
                         }
+                        return;
+                    }
+
+                    if (!isPreview && root.effectiveTransitionMode === "none") {
+                        lastWallpaper = nextPath;
+                        targetWallpaper = "";
+                        cancelTransition(false);
                         return;
                     }
 
@@ -1618,6 +2016,17 @@ PluginComponent {
 
                     invalidate();
 
+                    if (!isPreview && root.effectiveTransitionMode === "drawing-fallback") {
+                        drawingHasCache = false;
+                        drawingTexPath = "";
+                        timingTexPath = "";
+                        targetWallpaper = nextPath;
+                        activeEffect = "crossfade";
+                        activeDurationSec = Math.max(root.durationMs / 1000.0, 0.3);
+                        beginImageWait();
+                        return;
+                    }
+
                     const chosenEffect = root.pickNextEffect(lastPickedEffect);
                     lastPickedEffect = chosenEffect;
 
@@ -1631,7 +2040,7 @@ PluginComponent {
                         return;
                     }
 
-                    if (root.autoProcessAI && !isPreview) {
+                    if (root.effectiveAutoProcessAI && !isPreview) {
                         root.enqueuePrep(nextPath);
                     }
 
@@ -1676,9 +2085,15 @@ PluginComponent {
                     const nextWeId = root.extractWeBridgeId(newPath);
                     const nextVidId = root.extractVideoBridgeId(newPath);
                     const rawNow = SessionData.getMonitorWallpaper(modelData.name) || SessionData.wallpaperPath || "";
+                    if (root.enabled && root.enforcePowerPolicyForScreen(modelData.name, rawNow, newPath)) {
+                        if (root.effectiveWeScenePolicy === "skip" || root.effectiveVideoPolicy === "skip") {
+                            return;
+                        }
+                    }
                     if (root.enabled && root.videoPlaybackBackend === "skwd-paper" && root.videoInterceptExternal
+                            && root.effectiveVideoPolicy === "allow"
                             && root.isVideoPath(rawNow) && !root._videoBridgeFailedPaths[root.stripFileScheme(rawNow)]) {
-                        root.requestVideoBridge(rawNow, modelData.name, true);
+                        root.requestVideoBridge(rawNow, modelData.name, true, false);
                     }
                     const posterPendingNow = root.isVideoPath(rawNow)
                         && typeof VideoWallpaperService !== "undefined"
@@ -1830,7 +2245,7 @@ PluginComponent {
                 }
 
                 function applyUncachedFallback(checkedRawPath) {
-                    if (root.autoProcessAI) {
+                    if (root.effectiveAutoProcessAI) {
                         root.enqueuePrep(checkedRawPath);
                     }
 
@@ -2271,7 +2686,7 @@ PluginComponent {
                             id: effectLoader
                             anchors.fill: parent
                             active: transWindow.isTransitioning && !!transWindow._ss
-                            layer.enabled: root.renderScale < 0.99
+                            layer.enabled: root.effectiveRenderScale < 0.99
                             layer.smooth: true
                             layer.textureSize: Qt.size(transWindow.renderW, transWindow.renderH)
                             sourceComponent: {
@@ -2710,10 +3125,11 @@ PluginComponent {
         if (
             !root._applyBridgeBypass
             && root.videoPlaybackBackend === "skwd-paper"
+            && root.effectiveVideoPolicy === "allow"
             && root.isVideoPath(path)
             && !root._videoBridgeFailedPaths[root.stripFileScheme(path)]
         ) {
-            root.requestVideoBridge(path, screenName || "", true);
+            root.requestVideoBridge(path, screenName || "", true, false);
             return;
         }
         if (

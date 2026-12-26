@@ -4640,6 +4640,35 @@ class CodeRabbitAuditFixesTests(unittest.TestCase):
             finally:
                 sock_srv.close()
 
+    def test_list_static_wallpapers_excludes_videos_and_bridges(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "alpine.jpg").write_bytes(b"img")
+            (root / "sunset.webp").write_bytes(b"img")
+            (root / "clip.mp4").write_bytes(b"vid")
+            (root / "we-3354366708.png").write_bytes(b"bridge")
+            (root / "Anime [we-3135696887].jpg").write_bytes(b"bridge")
+            (root / "Loop [vid-abcdef123456].jpg").write_bytes(b"bridge")
+            (root / ".hidden.png").write_bytes(b"hidden")
+            sub = root / "sub"
+            sub.mkdir()
+            (sub / "forest.png").write_bytes(b"img")
+            (sub / "subclip.webm").write_bytes(b"vid")
+
+            res_flat = wd.handle_list_static_wallpapers({"folder": str(root), "recursive": False})
+            self.assertEqual(res_flat["count"], 2)
+            self.assertEqual(
+                [Path(p).name for p in res_flat["files"]],
+                ["alpine.jpg", "sunset.webp"],
+            )
+
+            res_rec = wd.handle_list_static_wallpapers({"folder": str(root), "recursive": True})
+            self.assertEqual(res_rec["count"], 3)
+            self.assertEqual(
+                [Path(p).name for p in res_rec["files"]],
+                ["alpine.jpg", "forest.png", "sunset.webp"],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
