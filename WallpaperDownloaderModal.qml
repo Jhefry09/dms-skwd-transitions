@@ -562,6 +562,7 @@ DFloatingWindow {
                     }
                 }
             }
+            if (typeof saved.searchQuery === "string") searchQuery = saved.searchQuery;
             if (typeof saved.whCatGeneral === "boolean") whCatGeneral = saved.whCatGeneral;
             if (typeof saved.whCatAnime === "boolean") whCatAnime = saved.whCatAnime;
             if (typeof saved.whCatPeople === "boolean") whCatPeople = saved.whCatPeople;
@@ -604,6 +605,7 @@ DFloatingWindow {
             if (typeof PluginService !== "undefined" && typeof PluginService.savePluginState === "function") {
                 PluginService.savePluginState(pluginId, "downloaderState", {
                     activeSource: activeSource,
+                    searchQuery: searchQuery,
                     whCatGeneral: whCatGeneral,
                     whCatAnime: whCatAnime,
                     whCatPeople: whCatPeople,

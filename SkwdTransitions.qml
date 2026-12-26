@@ -266,6 +266,13 @@ PluginComponent {
     property bool _previewInitialized: false
 
     property bool downloaderDashHook: pluginData.downloaderDashHook !== undefined ? pluginData.downloaderDashHook : true
+    property int downloaderIdleUnloadMin: {
+        const raw = pluginData.downloaderIdleUnloadMin;
+        if (raw === undefined || raw === null || raw === "")
+            return 5;
+        const parsed = parseInt(String(raw), 10);
+        return isNaN(parsed) ? 5 : parsed;
+    }
     property real downloaderOpenNonce: pluginData.downloaderOpenNonce !== undefined ? pluginData.downloaderOpenNonce : 0.0
     property real lastDownloaderOpenNonce: 0.0
     property bool _downloaderNonceInitialized: false
@@ -653,6 +660,7 @@ PluginComponent {
     }
 
     function openDownloader(screenName) {
+        downloaderUnloadTimer.stop();
         _pendingDownloaderScreen = screenName ? String(screenName) : "";
         if (downloaderModalLoader.item) {
             Qt.callLater(() => {
@@ -662,6 +670,31 @@ PluginComponent {
             return;
         }
         downloaderModalLoader.active = true;
+    }
+
+    onDownloaderIdleUnloadMinChanged: {
+        if (!downloaderModalLoader.active || !downloaderModalLoader.item) {
+            downloaderUnloadTimer.stop();
+            return;
+        }
+        if (downloaderModalLoader.item.visible) {
+            downloaderUnloadTimer.stop();
+        } else {
+            scheduleDownloaderUnload();
+        }
+    }
+
+    function scheduleDownloaderUnload() {
+        if (!downloaderModalLoader.active || !downloaderModalLoader.item || downloaderModalLoader.item.visible) {
+            downloaderUnloadTimer.stop();
+            return;
+        }
+        if (root.downloaderIdleUnloadMin < 0) {
+            downloaderUnloadTimer.stop();
+            return;
+        }
+        downloaderUnloadTimer.interval = root.downloaderIdleUnloadMin === 0 ? 250 : root.downloaderIdleUnloadMin * 60000;
+        downloaderUnloadTimer.restart();
     }
 
     function openPluginSettings() {
@@ -2441,6 +2474,26 @@ PluginComponent {
         });
     }
 
+    Timer {
+        id: downloaderUnloadTimer
+        repeat: false
+        onTriggered: {
+            if (!downloaderModalLoader.active || !downloaderModalLoader.item)
+                return;
+            const modal = downloaderModalLoader.item;
+            if (modal.visible)
+                return;
+            if (modal.downloadBusy || modal.steamDeleteBusy || modal.steamPropsSaving) {
+                interval = 15000;
+                restart();
+                return;
+            }
+            if (typeof modal.saveDownloaderState === "function")
+                modal.saveDownloaderState();
+            downloaderModalLoader.active = false;
+        }
+    }
+
     Loader {
         id: downloaderModalLoader
         active: false
@@ -2448,6 +2501,7 @@ PluginComponent {
         onLoaded: {
             if (!item)
                 return;
+            downloaderUnloadTimer.stop();
             item.pluginId = root.pluginId || "dmsSkwdTransitions";
             item.pluginData = Qt.binding(() => root.pluginData);
             item.externalApplyHandler = true;
@@ -2461,6 +2515,13 @@ PluginComponent {
     Connections {
         target: downloaderModalLoader.item
         ignoreUnknownSignals: true
+        function onVisibleChanged() {
+            if (downloaderModalLoader.item && downloaderModalLoader.item.visible) {
+                downloaderUnloadTimer.stop();
+            } else {
+                root.scheduleDownloaderUnload();
+            }
+        }
         function onWeScenePropertiesUpdated(workshopId) {
             root.reapplyWeWorkshopId(workshopId);
         }

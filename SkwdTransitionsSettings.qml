@@ -2588,6 +2588,23 @@ PluginSettings {
             defaultValue: true
         }
 
+        SelectionSetting {
+            settingKey: "downloaderIdleUnloadMin"
+            label: "Unload Downloader After Idle"
+            description: "Keeps the downloader UI and thumbnails warm briefly after closing, then unloads it to free RAM. Search text and filters are saved automatically."
+            defaultValue: "5"
+            options: [
+                { label: "Immediately on close", value: "0" },
+                { label: "1 minute", value: "1" },
+                { label: "3 minutes", value: "3" },
+                { label: "5 minutes (Default)", value: "5" },
+                { label: "10 minutes", value: "10" },
+                { label: "15 minutes", value: "15" },
+                { label: "30 minutes", value: "30" },
+                { label: "Never (Keep in memory)", value: "-1" }
+            ]
+        }
+
         StringSetting {
             id: downloadFolderSetting
             settingKey: "downloadFolder"
