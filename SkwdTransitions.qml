@@ -78,6 +78,8 @@ PluginComponent {
     property bool autoProcessAI: pluginData.autoProcessAI || false
     property string renderLayer: pluginData.renderLayer || "background"
     property bool blurOnOverview: pluginData.blurOnOverview !== undefined ? pluginData.blurOnOverview : true
+    property string idleOverlayMode: pluginData.idleOverlayMode || "unmap-on-animated"
+    readonly property string effectiveIdleOverlayMode: idleOverlayMode
     property string sandDensity: pluginData.sandDensity || "medium"
 
     readonly property var validEffectIds: [
@@ -791,7 +793,7 @@ PluginComponent {
                 anchors.right: true
 
                 color: "transparent"
-                visible: root.enabled && !surfaceBounce
+                visible: root.enabled && !surfaceBounce && (!idleUnmapped || isPreparing || isTransitioning || clearingFrame || _preCoverActive)
                 updatesEnabled: isPreparing || isTransitioning || clearingFrame
 
                 Region {
@@ -832,9 +834,16 @@ PluginComponent {
                 property int requestId: 0
                 property int activeCheckRequestId: 0
                 property bool surfaceBounce: false
+                property bool idleUnmapped: false
                 property bool _wedgeBounced: false
                 property bool _isPreviewTransition: false
                 property string _wePreloadedId: ""
+                readonly property bool screenHasAnimatedWallpaper: root.isVideoPath(rawScreenWallpaper)
+                    || root.extractWeBridgeId(rawScreenWallpaper) !== ""
+                    || !!root.activeWeMonitors[modelData.name]
+                readonly property bool shouldUnmapAtIdle: root.effectiveIdleOverlayMode === "always-unmap"
+                    || (root.effectiveIdleOverlayMode === "unmap-on-animated" && screenHasAnimatedWallpaper)
+                readonly property var _ss: shaderSourcesLoader.item
                 property bool drawingHasCache: false
                 readonly property url lastWallpaperUrl: root.toFileUrl(lastWallpaper)
                 readonly property url targetWallpaperUrl: root.toFileUrl(targetWallpaper)
@@ -892,6 +901,7 @@ PluginComponent {
                     }
                     requestClearFrame();
                     scheduleRaiseSurface(2500);
+                    scheduleIdleUnmap();
                     if (root.enabled && root.weEnabled && root.extractWeBridgeId(currentScreenWallpaper) !== "") {
                         Qt.callLater(() => root.syncWeForScreen(modelData.name, transWindow.currentScreenWallpaper));
                     } else if (root.weEnabled) {
@@ -899,11 +909,51 @@ PluginComponent {
                     }
                 }
 
+                onScreenHasAnimatedWallpaperChanged: {
+                    if (shouldUnmapAtIdle) {
+                        scheduleIdleUnmap();
+                    } else {
+                        idleUnmapTimer.stop();
+                        if (idleUnmapped) {
+                            idleUnmapped = false;
+                            scheduleRaiseSurface(1500);
+                        }
+                    }
+                }
+
+                Timer {
+                    id: idleUnmapTimer
+                    interval: 5000
+                    repeat: false
+                    onTriggered: {
+                        if (!root.enabled || !transWindow.shouldUnmapAtIdle)
+                            return;
+                        if (transWindow.isPreparing || transWindow.isTransitioning || transWindow.clearingFrame || transWindow._preCoverActive || transWindow.waitingForImages)
+                            return;
+                        raiseDelayTimer.stop();
+                        transWindow.idleUnmapped = true;
+                    }
+                }
+
+                function scheduleIdleUnmap() {
+                    if (!root.enabled || !shouldUnmapAtIdle) {
+                        idleUnmapTimer.stop();
+                        return;
+                    }
+                    if (isPreparing || isTransitioning || clearingFrame || _preCoverActive || waitingForImages) {
+                        return;
+                    }
+                    idleUnmapTimer.restart();
+                }
+
                 Timer {
                     id: clearFrameSafetyTimer
                     interval: 500
                     repeat: false
-                    onTriggered: transWindow.clearingFrame = false
+                    onTriggered: {
+                        transWindow.clearingFrame = false;
+                        transWindow.scheduleIdleUnmap();
+                    }
                 }
 
                 Timer {
@@ -945,6 +995,7 @@ PluginComponent {
                     checkProcess.running = false;
                     targetWallpaper = "";
                     raiseDelayTimer.stop();
+                    idleUnmapTimer.stop();
                     surfaceBounceRestoreTimer.stop();
                     clearFrameSafetyTimer.stop();
                     imageLoadTimeoutTimer.stop();
@@ -952,6 +1003,7 @@ PluginComponent {
                     animTimeoutTimer.stop();
                     preCoverSafetyTimer.stop();
                     surfaceBounce = false;
+                    idleUnmapped = false;
                     clearingFrame = false;
                     pendingClearFrame = false;
                     _preCoverActive = false;
@@ -980,6 +1032,8 @@ PluginComponent {
                         clearFrameSafetyTimer.stop();
                         return;
                     }
+                    idleUnmapTimer.stop();
+                    idleUnmapped = false;
                     pendingClearFrame = false;
                     clearingFrame = true;
                     clearFrameSafetyTimer.restart();
@@ -1009,7 +1063,7 @@ PluginComponent {
                 }
 
                 function raiseSurface() {
-                    if (!root.enabled || root.renderLayer !== "background" || screenOccludedByFullscreen || IdleService.isShellLocked) {
+                    if (!root.enabled || root.renderLayer !== "background" || screenOccludedByFullscreen || IdleService.isShellLocked || idleUnmapped) {
                         return;
                     }
                     if (isPreparing || isTransitioning || clearingFrame) {
@@ -1062,10 +1116,13 @@ PluginComponent {
                     if (commitTarget && targetWallpaper && !targetWallpaper.startsWith("#") && !root.isVideoPath(targetWallpaper)) {
                         lastWallpaper = targetWallpaper;
                     }
+                    targetWallpaper = "";
                     invalidate();
                     if (wasActive) {
                         requestClearFrame();
                         scheduleRaiseSurface(3500);
+                    } else {
+                        scheduleIdleUnmap();
                     }
                     if (root.enabled && root.weEnabled && !transWindow._isPreviewTransition) {
                         const currentWeId = root.extractWeBridgeId(transWindow.currentScreenWallpaper);
@@ -1090,14 +1147,15 @@ PluginComponent {
                 }
 
                 function scheduleEffectSources() {
-                    srcPrevious.scheduleUpdate();
-                    srcTarget.scheduleUpdate();
+                    if (!_ss) return;
+                    _ss.srcPrevious.scheduleUpdate();
+                    _ss.srcTarget.scheduleUpdate();
                     if (activeNeedsStudioEnv) {
-                        srcStudioEnv.scheduleUpdate();
+                        _ss.srcStudioEnv.scheduleUpdate();
                     }
                     if (drawingHasCache) {
-                        srcDrawing.scheduleUpdate();
-                        srcTiming.scheduleUpdate();
+                        _ss.srcDrawing.scheduleUpdate();
+                        _ss.srcTiming.scheduleUpdate();
                     }
                 }
 
@@ -1124,44 +1182,44 @@ PluginComponent {
                 }
 
                 function checkImagesReady() {
-                    if (!waitingForImages) return;
+                    if (!waitingForImages || !_ss) return;
                     const expectedPrev = transWindow.lastWallpaperUrl.toString();
                     const expectedTarget = transWindow.targetWallpaperUrl.toString();
-                    if (expectedPrev && imgPrevious.status === Image.Error) {
-                        cancelTransition(!!expectedTarget && imgTarget.status !== Image.Error && !root.isVideoPath(targetWallpaper));
+                    if (expectedPrev && _ss.imgPrevious.status === Image.Error) {
+                        cancelTransition(!!expectedTarget && _ss.imgTarget.status !== Image.Error && !root.isVideoPath(targetWallpaper));
                         return;
                     }
-                    if (expectedPrev && (imgPrevious.status !== Image.Ready || imgPrevious.source.toString() !== expectedPrev)) {
+                    if (expectedPrev && (_ss.imgPrevious.status !== Image.Ready || _ss.imgPrevious.source.toString() !== expectedPrev)) {
                         return;
                     }
-                    if (!expectedTarget || imgTarget.status === Image.Error) {
+                    if (!expectedTarget || _ss.imgTarget.status === Image.Error) {
                         cancelTransition(false);
                         return;
                     }
                     if (drawingHasCache) {
-                        if (imgDrawing.status === Image.Error || imgTiming.status === Image.Error) {
+                        if (_ss.imgDrawing.status === Image.Error || _ss.imgTiming.status === Image.Error) {
                             drawingHasCache = false;
                             drawingTexPath = "";
                             timingTexPath = "";
                             applyUncachedFallback(targetWallpaper);
                             return;
                         }
-                        if (imgDrawing.status !== Image.Ready || imgTiming.status !== Image.Ready
-                                || imgDrawing.source.toString() !== transWindow.drawingTexPath.toString()
-                                || imgTiming.source.toString() !== transWindow.timingTexPath.toString()) {
+                        if (_ss.imgDrawing.status !== Image.Ready || _ss.imgTiming.status !== Image.Ready
+                                || _ss.imgDrawing.source.toString() !== transWindow.drawingTexPath.toString()
+                                || _ss.imgTiming.source.toString() !== transWindow.timingTexPath.toString()) {
                             return;
                         }
                     }
-                    if (imgTarget.status !== Image.Ready || imgTarget.source.toString() !== expectedTarget) {
+                    if (_ss.imgTarget.status !== Image.Ready || _ss.imgTarget.source.toString() !== expectedTarget) {
                         return;
                     }
                     if (activeNeedsStudioEnv) {
-                        if (imgStudioEnv.status === Image.Error) {
+                        if (_ss.imgStudioEnv.status === Image.Error) {
                             console.warn("DmsSkwdTransitions: failed to load studio_environment.png");
                             cancelTransition(true);
                             return;
                         }
-                        if (imgStudioEnv.status !== Image.Ready) {
+                        if (_ss.imgStudioEnv.status !== Image.Ready) {
                             return;
                         }
                     }
@@ -1211,10 +1269,12 @@ PluginComponent {
                     pendingClearFrame = false;
                     clearFrameSafetyTimer.stop();
                     raiseDelayTimer.stop();
+                    idleUnmapTimer.stop();
                     surfaceBounceRestoreTimer.stop();
                     if (surfaceBounce) {
                         surfaceBounce = false;
                     }
+                    idleUnmapped = false;
                     isPreparing = true;
                     isTransitioning = false;
                     transitionProgress = 0.0;
@@ -1352,6 +1412,17 @@ PluginComponent {
                         if (!wp || wp.startsWith("#") || root.isVideoPath(wp)) return;
                         transWindow.triggerTransition(wp, wp, true);
                     }
+                    function onEffectiveIdleOverlayModeChanged() {
+                        if (transWindow.shouldUnmapAtIdle) {
+                            transWindow.scheduleIdleUnmap();
+                        } else {
+                            idleUnmapTimer.stop();
+                            if (transWindow.idleUnmapped) {
+                                transWindow.idleUnmapped = false;
+                                transWindow.scheduleRaiseSurface(1500);
+                            }
+                        }
+                    }
                     function onPreCoverRequested(seq, targetScreen) {
                         if (targetScreen !== "" && SessionData.perMonitorWallpaper && targetScreen !== modelData.name)
                             return;
@@ -1359,7 +1430,7 @@ PluginComponent {
                             root.notifyPreCoverReady(seq, modelData.name);
                             return;
                         }
-                        const needsExtraSwap = transWindow.surfaceBounce || transWindow.clearingFrame;
+                        const needsExtraSwap = transWindow.surfaceBounce || transWindow.clearingFrame || transWindow.idleUnmapped;
                         if (transWindow.isTransitioning && transWindow.targetWallpaper && !transWindow.targetWallpaper.startsWith("#") && !root.isVideoPath(transWindow.targetWallpaper)) {
                             transWindow.lastWallpaper = transWindow.targetWallpaper;
                         }
@@ -1372,12 +1443,14 @@ PluginComponent {
                         transWindow._holdingVideoCover = false;
                         videoPosterTimeoutTimer.stop();
                         raiseDelayTimer.stop();
+                        idleUnmapTimer.stop();
                         surfaceBounceRestoreTimer.stop();
                         clearFrameSafetyTimer.stop();
                         imageLoadTimeoutTimer.stop();
                         firstFrameSafetyTimer.stop();
                         animTimeoutTimer.stop();
                         transWindow.surfaceBounce = false;
+                        transWindow.idleUnmapped = false;
                         transWindow.clearingFrame = false;
                         transWindow.pendingClearFrame = false;
                         transWindow._preCoverSeq = seq;
@@ -1566,6 +1639,7 @@ PluginComponent {
                                 transWindow.isTransitioning = false;
                                 transWindow.isPreparing = false;
                                 transWindow.lastWallpaper = transWindow.targetWallpaper;
+                                transWindow.targetWallpaper = "";
                                 transWindow.drawingHasCache = false;
                                 transWindow.drawingTexPath = "";
                                 transWindow.timingTexPath = "";
@@ -1609,6 +1683,7 @@ PluginComponent {
                                 transWindow.isTransitioning = false;
                                 transWindow.isPreparing = false;
                                 transWindow.lastWallpaper = transWindow.targetWallpaper;
+                                transWindow.targetWallpaper = "";
                                 transWindow.drawingHasCache = false;
                                 transWindow.drawingTexPath = "";
                                 transWindow.timingTexPath = "";
@@ -1662,6 +1737,7 @@ PluginComponent {
                                 transWindow.clearingFrame = false;
                                 transWindow.pendingClearFrame = false;
                                 clearFrameSafetyTimer.stop();
+                                transWindow.scheduleIdleUnmap();
                             }
                             if (transWindow.waitingForFirstEffectFrame) {
                                 if (transWindow._effectReadyFrames === 2) {
@@ -1679,129 +1755,149 @@ PluginComponent {
                         }
                     }
 
-                    Image {
-                        id: imgPrevious
-                        width: modelData.width
-                        height: modelData.height
-                        sourceSize: Qt.size(modelData.width, modelData.height)
-                        source: transWindow.lastWallpaperUrl
-                        fillMode: Image.PreserveAspectCrop
-                        asynchronous: true
-                        retainWhileLoading: true
-                        cache: true
-                        onStatusChanged: {
-                            if (status === Image.Ready) {
-                                srcPrevious.scheduleUpdate();
-                                transWindow.checkImagesReady();
+                    Loader {
+                        id: shaderSourcesLoader
+                        active: transWindow.waitingForImages || transWindow.isTransitioning
+                        onLoaded: transWindow.checkImagesReady()
+
+                        sourceComponent: Item {
+                            id: shaderSourcesItem
+                            property alias imgPrevious: imgPrevious
+                            property alias srcPrevious: srcPrevious
+                            property alias imgTarget: imgTarget
+                            property alias srcTarget: srcTarget
+                            property alias imgDrawing: imgDrawing
+                            property alias srcDrawing: srcDrawing
+                            property alias imgTiming: imgTiming
+                            property alias srcTiming: srcTiming
+                            property alias imgStudioEnv: imgStudioEnv
+                            property alias srcStudioEnv: srcStudioEnv
+
+                            Image {
+                                id: imgPrevious
+                                width: modelData.width
+                                height: modelData.height
+                                sourceSize: Qt.size(modelData.width, modelData.height)
+                                source: transWindow.lastWallpaperUrl
+                                fillMode: Image.PreserveAspectCrop
+                                asynchronous: true
+                                retainWhileLoading: true
+                                cache: true
+                                onStatusChanged: {
+                                    if (status === Image.Ready) {
+                                        srcPrevious.scheduleUpdate();
+                                        transWindow.checkImagesReady();
+                                    }
+                                }
+                            }
+
+                            ShaderEffectSource {
+                                id: srcPrevious
+                                width: 0
+                                height: 0
+                                sourceItem: imgPrevious
+                                hideSource: true
+                                live: false
+                                textureSize: Qt.size(modelData.width, modelData.height)
+                            }
+
+                            Image {
+                                id: imgTarget
+                                width: modelData.width
+                                height: modelData.height
+                                sourceSize: Qt.size(modelData.width, modelData.height)
+                                source: transWindow.targetWallpaperUrl
+                                fillMode: Image.PreserveAspectCrop
+                                asynchronous: true
+                                retainWhileLoading: true
+                                cache: true
+                                onStatusChanged: transWindow.checkImagesReady()
+                            }
+
+                            ShaderEffectSource {
+                                id: srcTarget
+                                width: 0
+                                height: 0
+                                sourceItem: imgTarget
+                                hideSource: true
+                                live: false
+                                textureSize: Qt.size(modelData.width, modelData.height)
+                            }
+
+                            Image {
+                                id: imgDrawing
+                                width: modelData.width
+                                height: modelData.height
+                                sourceSize: Qt.size(modelData.width, modelData.height)
+                                source: transWindow.drawingHasCache ? transWindow.drawingTexPath : ""
+                                fillMode: Image.PreserveAspectCrop
+                                asynchronous: true
+                                retainWhileLoading: false
+                                cache: false
+                                smooth: true
+                                onStatusChanged: transWindow.checkImagesReady()
+                            }
+
+                            ShaderEffectSource {
+                                id: srcDrawing
+                                width: 0
+                                height: 0
+                                sourceItem: imgDrawing
+                                hideSource: true
+                                live: false
+                                textureSize: transWindow.drawingHasCache ? Qt.size(modelData.width, modelData.height) : Qt.size(1, 1)
+                            }
+
+                            Image {
+                                id: imgTiming
+                                width: modelData.width
+                                height: modelData.height
+                                sourceSize: Qt.size(modelData.width, modelData.height)
+                                source: transWindow.drawingHasCache ? transWindow.timingTexPath : ""
+                                fillMode: Image.PreserveAspectCrop
+                                asynchronous: true
+                                retainWhileLoading: false
+                                cache: false
+                                smooth: false
+                                onStatusChanged: transWindow.checkImagesReady()
+                            }
+
+                            ShaderEffectSource {
+                                id: srcTiming
+                                width: 0
+                                height: 0
+                                sourceItem: imgTiming
+                                hideSource: true
+                                live: false
+                                textureSize: transWindow.drawingHasCache ? Qt.size(modelData.width, modelData.height) : Qt.size(1, 1)
+                                smooth: false
+                            }
+
+                            Image {
+                                id: imgStudioEnv
+                                width: 1536
+                                height: 1024
+                                sourceSize: Qt.size(1536, 1024)
+                                source: (!root.useFastIBL && transWindow.activeNeedsStudioEnv)
+                                    ? Qt.resolvedUrl("./shaders/assets/studio_environment.png")
+                                    : ""
+                                asynchronous: true
+                                cache: true
+                                smooth: false
+                                onStatusChanged: transWindow.checkImagesReady()
+                            }
+
+                            ShaderEffectSource {
+                                id: srcStudioEnv
+                                width: 0
+                                height: 0
+                                sourceItem: imgStudioEnv
+                                hideSource: true
+                                live: false
+                                smooth: false
+                                textureSize: (!root.useFastIBL && transWindow.activeNeedsStudioEnv) ? Qt.size(1536, 1024) : Qt.size(1, 1)
                             }
                         }
-                    }
-
-                    ShaderEffectSource {
-                        id: srcPrevious
-                        width: 0
-                        height: 0
-                        sourceItem: imgPrevious
-                        hideSource: true
-                        live: false
-                        textureSize: Qt.size(modelData.width, modelData.height)
-                    }
-
-                    Image {
-                        id: imgTarget
-                        width: modelData.width
-                        height: modelData.height
-                        sourceSize: Qt.size(modelData.width, modelData.height)
-                        source: transWindow.targetWallpaperUrl
-                        fillMode: Image.PreserveAspectCrop
-                        asynchronous: true
-                        retainWhileLoading: true
-                        cache: true
-                        onStatusChanged: transWindow.checkImagesReady()
-                    }
-
-                    ShaderEffectSource {
-                        id: srcTarget
-                        width: 0
-                        height: 0
-                        sourceItem: imgTarget
-                        hideSource: true
-                        live: false
-                        textureSize: Qt.size(modelData.width, modelData.height)
-                    }
-
-                    Image {
-                        id: imgDrawing
-                        width: modelData.width
-                        height: modelData.height
-                        sourceSize: Qt.size(modelData.width, modelData.height)
-                        source: transWindow.drawingHasCache ? transWindow.drawingTexPath : ""
-                        fillMode: Image.PreserveAspectCrop
-                        asynchronous: true
-                        retainWhileLoading: false
-                        cache: false
-                        smooth: true
-                        onStatusChanged: transWindow.checkImagesReady()
-                    }
-
-                    ShaderEffectSource {
-                        id: srcDrawing
-                        width: 0
-                        height: 0
-                        sourceItem: imgDrawing
-                        hideSource: true
-                        live: false
-                        textureSize: Qt.size(modelData.width, modelData.height)
-                    }
-
-                    Image {
-                        id: imgTiming
-                        width: modelData.width
-                        height: modelData.height
-                        sourceSize: Qt.size(modelData.width, modelData.height)
-                        source: transWindow.drawingHasCache ? transWindow.timingTexPath : ""
-                        fillMode: Image.PreserveAspectCrop
-                        asynchronous: true
-                        retainWhileLoading: false
-                        cache: false
-                        smooth: false
-                        onStatusChanged: transWindow.checkImagesReady()
-                    }
-
-                    ShaderEffectSource {
-                        id: srcTiming
-                        width: 0
-                        height: 0
-                        sourceItem: imgTiming
-                        hideSource: true
-                        live: false
-                        textureSize: Qt.size(modelData.width, modelData.height)
-                        smooth: false
-                    }
-
-                    Image {
-                        id: imgStudioEnv
-                        width: 1536
-                        height: 1024
-                        sourceSize: Qt.size(1536, 1024)
-                        source: (!root.useFastIBL && (root.hasEnvStudioSelected || transWindow.activeNeedsStudioEnv))
-                            ? Qt.resolvedUrl("./shaders/assets/studio_environment.png")
-                            : ""
-                        asynchronous: true
-                        cache: true
-                        smooth: false
-                        onStatusChanged: transWindow.checkImagesReady()
-                    }
-
-                    ShaderEffectSource {
-                        id: srcStudioEnv
-                        width: 0
-                        height: 0
-                        sourceItem: imgStudioEnv
-                        hideSource: true
-                        live: false
-                        smooth: false
-                        textureSize: Qt.size(1536, 1024)
                     }
 
                     Item {
@@ -1823,7 +1919,7 @@ PluginComponent {
                         Loader {
                             id: effectLoader
                             anchors.fill: parent
-                            active: transWindow.isTransitioning
+                            active: transWindow.isTransitioning && !!transWindow._ss
                             layer.enabled: root.renderScale < 0.99
                             layer.smooth: true
                             layer.textureSize: Qt.size(transWindow.renderW, transWindow.renderH)
@@ -1874,8 +1970,8 @@ PluginComponent {
                         id: cosmicVortexComp
                         ShaderEffect {
                             anchors.fill: parent
-                            property variant source1: srcPrevious
-                            property variant source2: srcTarget
+                            property variant source1: transWindow._ss ? transWindow._ss.srcPrevious : null
+                            property variant source2: transWindow._ss ? transWindow._ss.srcTarget : null
                             property real progress: transWindow.transitionProgress
                             property real twistStrength: root.vortexTwist
                             property real chromatic: root.vortexChromatic / 100.0
@@ -1898,8 +1994,8 @@ PluginComponent {
                         id: photoCutoutComp
                         ShaderEffect {
                             anchors.fill: parent
-                            property variant source1: srcPrevious
-                            property variant source2: srcTarget
+                            property variant source1: transWindow._ss ? transWindow._ss.srcPrevious : null
+                            property variant source2: transWindow._ss ? transWindow._ss.srcTarget : null
                             property real progress: transWindow.transitionProgress
                             property real screenWidth: transWindow.renderW
                             property real screenHeight: transWindow.renderH
@@ -1917,8 +2013,8 @@ PluginComponent {
                         id: cropRelayComp
                         ShaderEffect {
                             anchors.fill: parent
-                            property variant source1: srcPrevious
-                            property variant source2: srcTarget
+                            property variant source1: transWindow._ss ? transWindow._ss.srcPrevious : null
+                            property variant source2: transWindow._ss ? transWindow._ss.srcTarget : null
                             property real progress: transWindow.transitionProgress
                             property real screenWidth: transWindow.renderW
                             property real screenHeight: transWindow.renderH
@@ -1933,8 +2029,8 @@ PluginComponent {
                         id: paperHeartComp
                         ShaderEffect {
                             anchors.fill: parent
-                            property variant source1: srcPrevious
-                            property variant source2: srcTarget
+                            property variant source1: transWindow._ss ? transWindow._ss.srcPrevious : null
+                            property variant source2: transWindow._ss ? transWindow._ss.srcTarget : null
                             property real progress: transWindow.transitionProgress
                             property real screenWidth: transWindow.renderW
                             property real screenHeight: transWindow.renderH
@@ -1951,9 +2047,9 @@ PluginComponent {
                         id: slatTurnComp
                         ShaderEffect {
                             anchors.fill: parent
-                            property variant source1: srcPrevious
-                            property variant source2: srcTarget
-                            property variant studioEnv: root.useFastIBL ? srcPrevious : srcStudioEnv
+                            property variant source1: transWindow._ss ? transWindow._ss.srcPrevious : null
+                            property variant source2: transWindow._ss ? transWindow._ss.srcTarget : null
+                            property variant studioEnv: (!transWindow._ss || root.useFastIBL) ? (transWindow._ss ? transWindow._ss.srcPrevious : null) : transWindow._ss.srcStudioEnv
                             property real progress: transWindow.transitionProgress
                             property real slatCount: root.slatCount
                             property real screenWidth: transWindow.renderW
@@ -1970,9 +2066,9 @@ PluginComponent {
                         id: sunlitArcadeComp
                         ShaderEffect {
                             anchors.fill: parent
-                            property variant source1: srcPrevious
-                            property variant source2: srcTarget
-                            property variant studioEnv: root.useFastIBL ? srcPrevious : srcStudioEnv
+                            property variant source1: transWindow._ss ? transWindow._ss.srcPrevious : null
+                            property variant source2: transWindow._ss ? transWindow._ss.srcTarget : null
+                            property variant studioEnv: (!transWindow._ss || root.useFastIBL) ? (transWindow._ss ? transWindow._ss.srcPrevious : null) : transWindow._ss.srcStudioEnv
                             property real progress: transWindow.transitionProgress
                             property real screenWidth: transWindow.renderW
                             property real screenHeight: transWindow.renderH
@@ -1990,8 +2086,8 @@ PluginComponent {
                         id: glitchComp
                         ShaderEffect {
                             anchors.fill: parent
-                            property variant source1: srcPrevious
-                            property variant source2: srcTarget
+                            property variant source1: transWindow._ss ? transWindow._ss.srcPrevious : null
+                            property variant source2: transWindow._ss ? transWindow._ss.srcTarget : null
                             property real progress: transWindow.transitionProgress
                             property real glitchScale: root.glitchScale / 100.0
                             property real chromatic: root.glitchChromatic / 100.0
@@ -2013,8 +2109,8 @@ PluginComponent {
                         id: standardComp
                         ShaderEffect {
                             anchors.fill: parent
-                            property variant source1: srcPrevious
-                            property variant source2: srcTarget
+                            property variant source1: transWindow._ss ? transWindow._ss.srcPrevious : null
+                            property variant source2: transWindow._ss ? transWindow._ss.srcTarget : null
                             property real progress: transWindow.transitionProgress
                             property real screenWidth: transWindow.renderW
                             property real screenHeight: transWindow.renderH
@@ -2029,10 +2125,10 @@ PluginComponent {
                         id: drawingComp
                         ShaderEffect {
                             anchors.fill: parent
-                            property variant source1: srcPrevious
-                            property variant source2: srcTarget
-                            property variant drawingTex: transWindow.drawingHasCache ? srcDrawing : srcTarget
-                            property variant timingTex: transWindow.drawingHasCache ? srcTiming : srcTarget
+                            property variant source1: transWindow._ss ? transWindow._ss.srcPrevious : null
+                            property variant source2: transWindow._ss ? transWindow._ss.srcTarget : null
+                            property variant drawingTex: (transWindow._ss && transWindow.drawingHasCache) ? transWindow._ss.srcDrawing : (transWindow._ss ? transWindow._ss.srcTarget : null)
+                            property variant timingTex: (transWindow._ss && transWindow.drawingHasCache) ? transWindow._ss.srcTiming : (transWindow._ss ? transWindow._ss.srcTarget : null)
                             property real progress: transWindow.transitionProgress
                             property real durationSec: transWindow.activeDurationSec
                             property real screenWidth: transWindow.renderW
@@ -2073,8 +2169,8 @@ PluginComponent {
 
                             ShaderEffect {
                                 anchors.fill: parent
-                                property variant source1: srcPrevious
-                                property variant source2: srcTarget
+                                property variant source1: transWindow._ss ? transWindow._ss.srcPrevious : null
+                                property variant source2: transWindow._ss ? transWindow._ss.srcTarget : null
                                 property real progress: transWindow.transitionProgress
                                 property real screenWidth: transWindow.renderW
                                 property real screenHeight: transWindow.renderH
@@ -2097,8 +2193,8 @@ PluginComponent {
                                         resolution: Qt.size(335, 188)
                                     }
 
-                                    property variant source1: srcPrevious
-                                    property variant source2: srcTarget
+                                    property variant source1: transWindow._ss ? transWindow._ss.srcPrevious : null
+                                    property variant source2: transWindow._ss ? transWindow._ss.srcTarget : null
                                     property real progress: transWindow.transitionProgress
                                     property real screenWidth: width
                                     property real screenHeight: height

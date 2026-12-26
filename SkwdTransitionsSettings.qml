@@ -1355,6 +1355,18 @@ PluginSettings {
     }
 
     SelectionSetting {
+        settingKey: "idleOverlayMode"
+        label: "Idle Overlay Surface"
+        description: "Unmapping the transition overlay while idle avoids an extra full-screen RGBA layer composited over animated wallpapers."
+        defaultValue: "unmap-on-animated"
+        options: [
+            { label: "Unmap on Animated Wallpapers (Recommended)", value: "unmap-on-animated" },
+            { label: "Always Unmap When Idle", value: "always-unmap" },
+            { label: "Keep Mapped (Zero External Flash)", value: "mapped" }
+        ]
+    }
+
+    SelectionSetting {
         settingKey: "shaderQuality"
         label: "Shader Quality"
         description: "Balanced uses fast analytic studio lighting (60 FPS on integrated GPU); High enables full 3D environment map sampling."
