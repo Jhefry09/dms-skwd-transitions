@@ -4522,6 +4522,124 @@ class CodeRabbitAuditFixesTests(unittest.TestCase):
             finally:
                 sock_srv.close()
 
+    def test_video_bridge_prepare_and_cache_reuse(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "data"
+            video = root / "sample.mp4"
+            video.write_bytes(b"fake-video-data")
+            ffmpeg_calls: list[list[str]] = []
+
+            def fake_run(argv: list[str], **kwargs):
+                ffmpeg_calls.append(argv)
+                out_path = Path(argv[-1])
+                out_path.write_bytes(b"\xff\xd8\xff\xe0fakejpeg")
+                return _FakeCompletedProcess(0)
+
+            res1 = wd.prepare_video_bridge(
+                str(video),
+                data_dir=data_dir,
+                which=lambda n: "/usr/bin/ffmpeg" if n == "ffmpeg" else None,
+                run_cmd=fake_run,
+            )
+            self.assertEqual(res1["type"], "video_bridge")
+            self.assertFalse(res1["cached"])
+            self.assertTrue(Path(res1["bridge_path"]).is_file())
+            self.assertEqual(wd._extract_video_bridge_id_from_stem(Path(res1["bridge_path"]).stem), res1["video_id"])
+            self.assertEqual(len(ffmpeg_calls), 1)
+
+            # Second call hits cache without re-running ffmpeg
+            res2 = wd.prepare_video_bridge(
+                str(video),
+                data_dir=data_dir,
+                which=lambda n: "/usr/bin/ffmpeg" if n == "ffmpeg" else None,
+                run_cmd=fake_run,
+            )
+            self.assertTrue(res2["cached"])
+            self.assertEqual(res2["bridge_path"], res1["bridge_path"])
+            self.assertEqual(len(ffmpeg_calls), 1)
+
+    def test_we_control_apply_video_mixed_with_we_scene(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "data"
+            ws_dir = root / "workshop"
+            scene_dir = ws_dir / "3354366708"
+            scene_dir.mkdir(parents=True)
+            (scene_dir / "project.json").write_text(json.dumps({"title": "Scene", "type": "scene", "file": "scene.json"}), encoding="utf-8")
+            video = root / "clip.mp4"
+            video.write_bytes(b"video")
+
+            def fake_ffmpeg(argv: list[str], **kwargs):
+                Path(argv[-1]).write_bytes(b"\xff\xd8\xff\xe0jpg")
+                return _FakeCompletedProcess(0)
+
+            bridge = wd.prepare_video_bridge(
+                str(video),
+                data_dir=data_dir,
+                which=lambda n: "/usr/bin/ffmpeg" if n == "ffmpeg" else None,
+                run_cmd=fake_ffmpeg,
+            )
+            sock_path = root / "paper.sock"
+            sock_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                sock_srv.bind(str(sock_path))
+                manifests: list[dict[str, object]] = []
+                envs: list[dict[str, str]] = []
+                attempts = 0
+
+                def fake_run(argv: list[str], **kwargs):
+                    nonlocal attempts
+                    if len(argv) > 1 and argv[1] == "status":
+                        return _FakeCompletedProcess(0, stdout=json.dumps({
+                            "result": {
+                                "assignments": [
+                                    {"outputs": ["HDMI-A-5"], "source": {"kind": "we", "path": str(scene_dir)}, "mute": True, "layer": "background"},
+                                ]
+                            }
+                        }))
+                    if len(argv) > 1 and argv[1] == "apply":
+                        attempts += 1
+                        manifests.append(json.loads(kwargs["input"]))
+                        if "env" in kwargs:
+                            envs.append(dict(kwargs["env"]))
+                        if attempts == 1:
+                            return _FakeCompletedProcess(1, stderr="changing renderer policy requires replace_all")
+                    return _FakeCompletedProcess(0)
+
+                res = wd.handle_we_control(
+                    {
+                        "command": "apply_video",
+                        "output": "eDP-1",
+                        "video_id": bridge["video_id"],
+                        "workshop_dir": str(ws_dir),
+                        "layer": "background",
+                        "mute": True,
+                        "max_fps": 30,
+                        "idle_seconds": 60,
+                        "overview_live_blur": False,
+                        "surface_namespace": "skwd-paper",
+                        "surface_blur": 24,
+                        "daemon_env": {"low_vram": True, "gpu_preference": "auto-igpu"},
+                    },
+                    data_dir=data_dir,
+                    which=lambda n: "/usr/bin/skwd-paper-v2" if n == "skwd-paper-v2" else None,
+                    run_cmd=fake_run,
+                    socket_path=str(sock_path),
+                    assets_dir="/tmp/assets",
+                )
+                self.assertTrue(res["applied"])
+                self.assertEqual(res["kind"], "video")
+                final_m = manifests[-1]
+                self.assertTrue(final_m["replace_all"])
+                self.assertEqual(len(final_m["assignments"]), 2)
+                self.assertEqual(final_m["policy"]["surface"], {"namespace": "skwd-paper", "blur": 0, "dim": 0})
+                self.assertEqual(final_m["policy"]["output_fps"]["eDP-1"], 30)
+                self.assertEqual(final_m["policy"]["scene"]["assets_dir"], "/tmp/assets")
+                self.assertEqual(envs[-1]["LIBVA_DRIVER_NAME"], "iHD")
+            finally:
+                sock_srv.close()
+
 
 if __name__ == "__main__":
     unittest.main()

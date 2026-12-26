@@ -3092,6 +3092,34 @@ PluginSettings {
             }
         }
 
+        SelectionSetting {
+            id: videoPlaybackBackendSetting
+            settingKey: "videoPlaybackBackend"
+            label: "Video Playback Engine"
+            description: "Native DMS uses QtMultimedia (may fall back to CPU decoding). skwd-paper-v2 uses Vulkan Video / VAAPI hardware decoding via a static poster bridge so DMS never double-renders."
+            defaultValue: "dms"
+            options: [
+                { label: "DMS Native (QtMultimedia)", value: "dms" },
+                { label: "skwd-paper-v2 (HW Decode — Recommended)", value: "skwd-paper" }
+            ]
+        }
+
+        ToggleSetting {
+            visible: videoPlaybackBackendSetting.value === "skwd-paper"
+            settingKey: "videoInterceptExternal"
+            label: "Intercept External Video Wallpapers"
+            description: "When DMS sets a raw .mp4/.webm wallpaper directly (e.g., cycling), automatically bridge it to skwd-paper-v2 instead of decoding in QtMultimedia."
+            defaultValue: true
+        }
+
+        ToggleSetting {
+            visible: videoPlaybackBackendSetting.value === "skwd-paper"
+            settingKey: "videoOverviewLiveBlur"
+            label: "Live Overview Blur for Videos"
+            description: "Blurs skwd-paper-v2 videos live in Niri Overview (blur: 24). Note: on Niri, namespace \"skwd-paper\" stays enabled so videos stay in the backdrop; disabling blur saves compositor work."
+            defaultValue: false
+        }
+
         ToggleSetting {
             id: videoOptimizeEnabledSetting
             settingKey: "videoOptimizeEnabled"

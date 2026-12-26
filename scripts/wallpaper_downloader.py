@@ -2966,6 +2966,185 @@ def we_scene_opt_path(data_dir: Path | None = None) -> Path:
     return plugin_data_dir(data_dir) / "we-scene-opt.json"
 
 
+def video_bridges_dir(data_dir: Path | None = None) -> Path:
+    return plugin_data_dir(data_dir) / "video-bridges"
+
+
+def video_bridge_index_path(data_dir: Path | None = None) -> Path:
+    return plugin_data_dir(data_dir) / "video-bridge-index.json"
+
+
+VIDEO_BRIDGE_STEM_RE = re.compile(
+    r"^(?:vid-([0-9a-f]{8,16})|.+ \[vid-([0-9a-f]{8,16})\])$",
+    re.IGNORECASE,
+)
+
+
+def _extract_video_bridge_id_from_stem(stem: str) -> str | None:
+    match = VIDEO_BRIDGE_STEM_RE.fullmatch(str(stem or ""))
+    if not match:
+        return None
+    vid_id = (match.group(1) or match.group(2) or "").lower()
+    return vid_id or None
+
+
+def load_video_bridge_index(data_dir: Path | None = None) -> dict[str, dict[str, Any]]:
+    path = video_bridge_index_path(data_dir)
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return {}
+        return {str(k).lower(): v for k, v in data.items() if isinstance(v, dict)}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def save_video_bridge_entry(
+    video_id: str,
+    entry: dict[str, Any],
+    *,
+    data_dir: Path | None = None,
+) -> None:
+    clean_id = str(video_id or "").strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{8,16}", clean_id):
+        raise DownloaderError("Invalid video bridge ID")
+    target = video_bridge_index_path(data_dir)
+    with _locked_json_file(target):
+        idx = load_video_bridge_index(data_dir)
+        idx[clean_id] = entry
+        _atomic_write_json(target, idx)
+
+
+def prepare_video_bridge(
+    video_path: str,
+    *,
+    data_dir: Path | None = None,
+    which: Callable[[str], str | None] = shutil.which,
+    run_cmd: Callable[..., Any] = subprocess.run,
+) -> dict[str, Any]:
+    raw = str(video_path or "").strip()
+    if not raw:
+        raise DownloaderError("video_path is required")
+    if raw.startswith("file://"):
+        parsed = urllib.parse.urlparse(raw)
+        raw = urllib.parse.unquote(parsed.path)
+    src = Path(raw).expanduser()
+    if not src.is_file():
+        raise DownloaderError(f"Video file not found: {src}")
+    ext = src.suffix.lstrip(".").lower()
+    if ext not in ("mp4", "webm", "mkv", "mov"):
+        raise DownloaderError(f"Unsupported video format: .{ext or 'unknown'}")
+    real_path = str(src.resolve())
+    st = src.stat()
+    video_id = hashlib.sha256(real_path.encode("utf-8")).hexdigest()[:12]
+
+    bridges_dir = video_bridges_dir(data_dir)
+    bridges_dir.mkdir(parents=True, exist_ok=True)
+    stem_limit = 160
+    safe_stem = _sanitize_we_filename(src.stem, max_bytes=stem_limit) or "video"
+    bridge_path = bridges_dir / f"{safe_stem} [vid-{video_id}].jpg"
+
+    idx = load_video_bridge_index(data_dir)
+    cached = idx.get(video_id)
+    if (
+        isinstance(cached, dict)
+        and cached.get("video_path") == real_path
+        and cached.get("mtime_ns") == st.st_mtime_ns
+        and cached.get("size") == st.st_size
+        and Path(str(cached.get("bridge_path") or "")).is_file()
+    ):
+        return {
+            "type": "video_bridge",
+            "video_id": video_id,
+            "video_path": real_path,
+            "bridge_path": str(cached["bridge_path"]),
+            "cached": True,
+        }
+
+    ffmpeg_bin = which("ffmpeg")
+    if not ffmpeg_bin:
+        raise DownloaderError("ffmpeg is required to extract a static bridge poster for skwd-paper video playback")
+
+    tmp_fd, tmp_name = tempfile.mkstemp(prefix=".vidbridge-", suffix=".jpg", dir=str(bridges_dir))
+    os.close(tmp_fd)
+    tmp_path = Path(tmp_name)
+    try:
+        proc = None
+        for seek in ("0.5", "0"):
+            argv = [
+                ffmpeg_bin,
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-ss",
+                seek,
+                "-i",
+                real_path,
+                "-frames:v",
+                "1",
+                "-vf",
+                "scale='min(1920,iw)':-2",
+                "-q:v",
+                "3",
+                str(tmp_path),
+            ]
+            proc = run_cmd(
+                argv,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+            if proc.returncode == 0 and tmp_path.is_file() and tmp_path.stat().st_size > 0:
+                break
+        if proc is None or proc.returncode != 0 or not tmp_path.is_file() or tmp_path.stat().st_size == 0:
+            err_detail = (getattr(proc, "stderr", "") or getattr(proc, "stdout", "") or "").strip()[:240]
+            raise DownloaderError(f"Failed to extract video poster frame: {err_detail or 'empty output'}")
+        os.replace(str(tmp_path), str(bridge_path))
+    finally:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    save_video_bridge_entry(
+        video_id,
+        {
+            "video_path": real_path,
+            "bridge_path": str(bridge_path),
+            "mtime_ns": st.st_mtime_ns,
+            "size": st.st_size,
+        },
+        data_dir=data_dir,
+    )
+    return {
+        "type": "video_bridge",
+        "video_id": video_id,
+        "video_path": real_path,
+        "bridge_path": str(bridge_path),
+        "cached": False,
+    }
+
+
+def handle_video_bridge_prepare(
+    request: dict[str, Any],
+    *,
+    data_dir: Path | None = None,
+    which: Callable[[str], str | None] = shutil.which,
+    run_cmd: Callable[..., Any] = subprocess.run,
+) -> dict[str, Any]:
+    return prepare_video_bridge(
+        str(request.get("video_path") or ""),
+        data_dir=data_dir,
+        which=which,
+        run_cmd=run_cmd,
+    )
+
+
 def skwd_paper_env_state_path(data_dir: Path | None = None) -> Path:
     return plugin_data_dir(data_dir) / "skwd-paper-env.json"
 
@@ -6361,6 +6540,194 @@ def handle_we_control(
                 "daemon_restarted": restarted,
             }
 
+    if command == "apply_video":
+        output = validate_output_name(str(request.get("output") or ""), allow_empty=False)
+        layer = str(request.get("layer") or "background").strip().lower()
+        if layer not in WE_LAYERS:
+            layer = "background"
+        mute = bool(request.get("mute", True))
+        workshop_dir = str(request.get("workshop_dir") or "").strip()
+        video_id = str(request.get("video_id") or "").strip().lower()
+        video_path_raw = str(request.get("video_path") or "").strip()
+        if not video_path_raw and video_id:
+            entry = load_video_bridge_index(data_dir).get(video_id)
+            if isinstance(entry, dict):
+                video_path_raw = str(entry.get("video_path") or "").strip()
+        if not video_path_raw:
+            raise DownloaderError(f"Video path not found for bridge ID {video_id or 'empty'}")
+        if video_path_raw.startswith("file://"):
+            video_path_raw = urllib.parse.unquote(urllib.parse.urlparse(video_path_raw).path)
+        video_file = Path(video_path_raw).expanduser()
+        if not video_file.is_file():
+            raise DownloaderError(f"Video file not found: {video_file}")
+        real_video_path = str(video_file.resolve())
+
+        global_scene_opt = request.get("scene_opt") if isinstance(request.get("scene_opt"), dict) else None
+        power_scene_cap = request.get("power_scene_cap") if isinstance(request.get("power_scene_cap"), dict) else None
+        daemon_env_cfg = request.get("daemon_env") if isinstance(request.get("daemon_env"), dict) else None
+        child_env, env_fp = build_skwd_paper_env(daemon_env_cfg) if daemon_env_cfg is not None else (None, "")
+        max_fps_raw = request.get("max_fps", 30)
+        try:
+            video_max_fps = max(0, min(240, int(max_fps_raw)))
+        except (TypeError, ValueError):
+            video_max_fps = 30
+        idle_raw = request.get("idle_seconds", 60)
+        try:
+            video_idle_sec = max(0, min(3600, int(idle_raw)))
+        except (TypeError, ValueError):
+            video_idle_sec = 60
+
+        paper_bin = find_skwd_paper_bin(data_dir=data_dir, which=which)
+        if not paper_bin:
+            return {
+                "type": "error",
+                "code": "skwd_paper_missing",
+                "command": "apply_video",
+                "output": output,
+                "video_id": video_id,
+                "message": "skwd-paper-v2 is not installed; falling back to native DMS video playback.",
+            }
+
+        saved_scene_opts = load_we_scene_opt(data_dir)
+        resolved_assets_dir = (
+            (discover_we_assets_dir(workshop_dir) or "")
+            if assets_dir is None
+            else str(assets_dir).strip()
+        )
+        surface_namespace = _validate_surface_namespace(request.get("surface_namespace"))
+        overview_live_blur = bool(request.get("overview_live_blur", False))
+
+        def _build_video_policy(extra_assignments: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+            pol: dict[str, Any] = {}
+            out_fps: dict[str, int] = {}
+            if video_max_fps > 0:
+                out_fps[output] = video_max_fps
+            we_opts: list[dict[str, Any]] = []
+            for ex in extra_assignments or []:
+                ex_src = ex.get("source") if isinstance(ex.get("source"), dict) else {}
+                ex_kind = str(ex_src.get("kind") or "").lower()
+                if ex_kind == "we":
+                    ex_id = _extract_workshop_id_from_source_path(str(ex_src.get("path") or ""))
+                    ex_eff = resolve_effective_scene_opt(global_scene_opt, saved_scene_opts.get(ex_id), power_scene_cap)
+                    we_opts.append(ex_eff)
+                    for ex_out in ex.get("outputs") or []:
+                        out_fps[str(ex_out)] = int(ex_eff["fps"])
+                elif ex_kind == "video" and video_max_fps > 0:
+                    for ex_out in ex.get("outputs") or []:
+                        out_fps[str(ex_out)] = video_max_fps
+            if we_opts:
+                scene_pol, merged_idle = merge_scene_policies(we_opts, assets_dir=resolved_assets_dir)
+                if scene_pol:
+                    pol["scene"] = scene_pol
+                if merged_idle is not None and video_idle_sec > 0:
+                    pol["idle_seconds"] = min(merged_idle, video_idle_sec) if merged_idle > 0 else video_idle_sec
+                elif merged_idle is not None:
+                    pol["idle_seconds"] = merged_idle
+                else:
+                    pol["idle_seconds"] = video_idle_sec
+            else:
+                pol["idle_seconds"] = video_idle_sec
+            if out_fps:
+                pol["output_fps"] = out_fps
+            if surface_namespace:
+                blur_val = _validate_surface_pct(request.get("surface_blur", 0), "blur") if overview_live_blur else 0
+                dim_val = _validate_surface_pct(request.get("surface_dim", 0), "dim") if overview_live_blur else 0
+                pol["surface"] = {
+                    "namespace": surface_namespace,
+                    "blur": blur_val,
+                    "dim": dim_val,
+                }
+            return pol
+
+        def _invoke_video_apply(
+            extra_assignments: list[dict[str, Any]] | None = None,
+            replace_all: bool = False,
+        ) -> Any:
+            pol = _build_video_policy(extra_assignments)
+            target_assignment: dict[str, Any] = {
+                "outputs": [output],
+                "source": {"kind": "video", "path": real_video_path},
+                "fill_mode": "fill",
+                "mute": mute,
+                "volume": 0,
+                "layer": layer,
+            }
+            manifest: dict[str, Any] = {
+                "assignments": [*(extra_assignments or []), target_assignment],
+                "replace_all": bool(replace_all),
+            }
+            if pol:
+                manifest["policy"] = pol
+            cmd_kwargs: dict[str, Any] = {
+                "input": json.dumps(manifest, separators=(",", ":"), ensure_ascii=False),
+                "capture_output": True,
+                "text": True,
+                "timeout": 20,
+                "check": False,
+            }
+            if child_env is not None:
+                cmd_kwargs["env"] = child_env
+            return run_cmd([paper_bin, "apply", "--manifest", "-"], **cmd_kwargs)
+
+        with _locked_file(we_control_lock_path(data_dir)):
+            daemon_restarted = False
+            preserved_before_restart: list[dict[str, Any]] | None = None
+            if daemon_env_cfg is not None:
+                prev_fp = _load_skwd_paper_env_fingerprint(data_dir)
+                if prev_fp != env_fp and _is_unix_socket(sock):
+                    preserved_before_restart = _build_preserved_paper_assignments(
+                        paper_bin, output, run_cmd=run_cmd
+                    )
+                daemon_restarted = _restart_skwd_paper_if_env_changed(
+                    paper_bin, sock, env_fp, data_dir=data_dir, run_cmd=run_cmd, env=child_env
+                )
+            if daemon_restarted and preserved_before_restart:
+                proc = _invoke_video_apply(extra_assignments=preserved_before_restart, replace_all=True)
+            else:
+                proc = _invoke_video_apply()
+            if (
+                proc.returncode != 0
+                and "changing renderer policy requires replace_all"
+                in (proc.stderr or proc.stdout or "").lower()
+                and _is_unix_socket(sock)
+            ):
+                preserved = _build_preserved_paper_assignments(paper_bin, output, run_cmd=run_cmd)
+                if preserved is not None:
+                    proc = _invoke_video_apply(extra_assignments=preserved, replace_all=True)
+                else:
+                    try:
+                        run_cmd(
+                            [paper_bin, "stop", output],
+                            stdin=subprocess.DEVNULL,
+                            capture_output=True,
+                            text=True,
+                            timeout=10,
+                            check=False,
+                        )
+                    except (OSError, subprocess.SubprocessError):
+                        pass
+                    proc = _invoke_video_apply(replace_all=False)
+            if proc.returncode != 0:
+                err_detail = (proc.stderr or proc.stdout or "").strip()[:300]
+                return {
+                    "type": "error",
+                    "code": "skwd_paper_apply_failed",
+                    "command": "apply_video",
+                    "output": output,
+                    "video_id": video_id,
+                    "message": f"skwd-paper video failed ({proc.returncode}): {err_detail or 'unknown error'}",
+                }
+        return {
+            "type": "done",
+            "applied": True,
+            "kind": "video",
+            "output": output,
+            "video_id": video_id,
+            "video_path": real_video_path,
+            "surface_namespace": surface_namespace,
+            "daemon_restarted": daemon_restarted,
+        }
+
     if command == "apply":
         output = validate_output_name(str(request.get("output") or ""), allow_empty=False)
         workshop_id = validate_workshop_id(request.get("workshop_id"))
@@ -6631,6 +6998,8 @@ def dispatch(
         return handle_we_scene_opt_list(request)
     if action == "we_scene_opt_set":
         return handle_we_scene_opt_set(request)
+    if action == "video_bridge_prepare":
+        return handle_video_bridge_prepare(request)
     if action == "we_control":
         return handle_we_control(request)
     raise DownloaderError(f"Unsupported action: {action or 'empty'}")
