@@ -282,6 +282,26 @@ PluginComponent {
     property string wePaperLayer: pluginData.wePaperLayer || "background"
     property bool weMute: pluginData.weMute !== undefined ? pluginData.weMute : true
     property string steamWorkshopDir: pluginData.steamWorkshopDir || ""
+    property int weSceneMaxDimension: {
+        const parsed = parseInt(String(pluginData.weSceneMaxDimension !== undefined ? pluginData.weSceneMaxDimension : "1920"), 10);
+        return isNaN(parsed) ? 1920 : parsed;
+    }
+    property int weSceneMaxFps: {
+        const parsed = parseInt(String(pluginData.weSceneMaxFps !== undefined ? pluginData.weSceneMaxFps : "30"), 10);
+        return isNaN(parsed) ? 30 : parsed;
+    }
+    property string weSceneEffectLimit: pluginData.weSceneEffectLimit || "balanced"
+    property bool weSceneDisableParticles: pluginData.weSceneDisableParticles !== undefined ? pluginData.weSceneDisableParticles : false
+    property int weIdlePauseSeconds: {
+        const parsed = parseInt(String(pluginData.weIdlePauseSeconds !== undefined ? pluginData.weIdlePauseSeconds : "60"), 10);
+        return isNaN(parsed) ? 60 : parsed;
+    }
+    property bool weLowVramMode: pluginData.weLowVramMode !== undefined ? pluginData.weLowVramMode : true
+    property string weGpuPreference: pluginData.weGpuPreference || "auto-igpu"
+    property real weSceneOptNonce: pluginData.weSceneOptNonce !== undefined ? pluginData.weSceneOptNonce : 0.0
+    property real lastWeSceneOptNonce: 0.0
+    property bool _weSceneOptNonceInitialized: false
+    readonly property var powerSceneCap: null
     readonly property bool canPreloadWeUnderTransition: root.enabled && root.weEnabled && (
         (CompositorService.isNiri && root.renderLayer === "background" && root.wePaperLayer === "background")
         || (root.renderLayer === "bottom" && root.wePaperLayer === "background")
@@ -376,6 +396,8 @@ PluginComponent {
         _previewInitialized = true;
         lastDownloaderOpenNonce = downloaderOpenNonce;
         _downloaderNonceInitialized = true;
+        lastWeSceneOptNonce = weSceneOptNonce;
+        _weSceneOptNonceInitialized = true;
     }
 
     Component.onDestruction: {
@@ -425,6 +447,53 @@ PluginComponent {
         }
     }
 
+    onWeSceneOptNonceChanged: {
+        if (!_weSceneOptNonceInitialized) {
+            lastWeSceneOptNonce = weSceneOptNonce;
+            return;
+        }
+        if (weSceneOptNonce > 0 && weSceneOptNonce !== lastWeSceneOptNonce) {
+            lastWeSceneOptNonce = weSceneOptNonce;
+            reapplyActiveWeScenes();
+        }
+    }
+
+    function buildSceneOptPayload() {
+        return {
+            max_dimension: root.weSceneMaxDimension,
+            fps: root.weSceneMaxFps,
+            effect_preset: root.weSceneEffectLimit || "balanced",
+            disable_particles: root.weSceneDisableParticles,
+            idle_seconds: root.weIdlePauseSeconds
+        };
+    }
+
+    function buildDaemonEnvPayload() {
+        return {
+            low_vram: root.weLowVramMode,
+            gpu_preference: root.weGpuPreference || "auto-igpu"
+        };
+    }
+
+    function reapplyActiveWeScenes() {
+        if (!root.enabled || !root.weEnabled)
+            return;
+        const payload = {
+            action: "we_control",
+            command: "reapply_active",
+            workshop_dir: root.steamWorkshopDir,
+            scene_opt: root.buildSceneOptPayload(),
+            daemon_env: root.buildDaemonEnvPayload(),
+            surface_namespace: (CompositorService.isNiri && root.wePaperLayer === "background") ? "skwd-paper" : "",
+            surface_blur: root.weOverviewBlurActive ? 24 : 0,
+            surface_dim: 0
+        };
+        if (root.powerSceneCap) {
+            payload.power_scene_cap = root.powerSceneCap;
+        }
+        enqueueWeControl(payload);
+    }
+
     function extractWeBridgeId(path) {
         let clean = stripFileScheme(path);
         if (!clean) return "";
@@ -470,8 +539,8 @@ PluginComponent {
         const nextQueue = root._weQueue.slice();
         if (payload.command === "stop" && !payload.output) {
             root._weQueue = [payload];
-        } else if (payload.command === "surface") {
-            const filtered = nextQueue.filter(entry => entry.command !== "surface");
+        } else if (payload.command === "surface" || payload.command === "reapply_active") {
+            const filtered = nextQueue.filter(entry => entry.command !== payload.command);
             filtered.push(payload);
             root._weQueue = filtered;
         } else {
@@ -516,7 +585,7 @@ PluginComponent {
         const weId = extractWeBridgeId(wallpaperPath);
         if (weId !== "" && root.enabled && root.weEnabled) {
             setActiveWeMonitor(screenName, weId);
-            enqueueWeControl({
+            const payload = {
                 action: "we_control",
                 command: "apply",
                 output: screenName,
@@ -524,10 +593,16 @@ PluginComponent {
                 workshop_dir: root.steamWorkshopDir,
                 layer: root.wePaperLayer,
                 mute: root.weMute,
+                scene_opt: root.buildSceneOptPayload(),
+                daemon_env: root.buildDaemonEnvPayload(),
                 surface_namespace: (CompositorService.isNiri && root.wePaperLayer === "background") ? "skwd-paper" : "",
                 surface_blur: root.weOverviewBlurActive ? 24 : 0,
                 surface_dim: 0
-            });
+            };
+            if (root.powerSceneCap) {
+                payload.power_scene_cap = root.powerSceneCap;
+            }
+            enqueueWeControl(payload);
         } else {
             stopWeOnScreen(screenName);
         }
@@ -2483,7 +2558,7 @@ PluginComponent {
             const modal = downloaderModalLoader.item;
             if (modal.visible)
                 return;
-            if (modal.downloadBusy || modal.steamDeleteBusy || modal.steamPropsSaving) {
+            if (modal.downloadBusy || modal.steamDeleteBusy || modal.steamPropsSaving || modal.steamOptSaving) {
                 interval = 15000;
                 restart();
                 return;

@@ -83,6 +83,179 @@ PluginSettings {
     property var _videoOptStatusPayload: null
     property var _videoOptBatchPayload: null
 
+    property bool sceneOptListLoaded: false
+    property bool sceneOptListLoading: false
+    property var sceneOptScenes: []
+    property int sceneOptTotal: 0
+    property int sceneOptCustomCount: 0
+    property string sceneOptError: ""
+    property string sceneOptStatusMessage: ""
+    property string sceneOptExpandedId: ""
+    property var sceneOptDraft: ({})
+    property bool sceneOptSaving: false
+    property var _sceneOptListPayload: null
+    property var _sceneOptSavePayload: null
+
+    property string scenePropsTargetId: ""
+    property bool scenePropsLoading: false
+    property bool scenePropsSaving: false
+    property var scenePropsList: []
+    property var scenePropsDraft: ({})
+    property string scenePropsError: ""
+    property var _scenePropsPayload: null
+
+    function sceneOptConfigPayload() {
+        const dimParsed = parseInt(String(root.loadValue("weSceneMaxDimension", "1920")), 10);
+        const fpsParsed = parseInt(String(root.loadValue("weSceneMaxFps", "30")), 10);
+        const idleParsed = parseInt(String(root.loadValue("weIdlePauseSeconds", "60")), 10);
+        return {
+            max_dimension: isNaN(dimParsed) ? 1920 : dimParsed,
+            fps: isNaN(fpsParsed) ? 30 : fpsParsed,
+            effect_preset: String(root.loadValue("weSceneEffectLimit", "balanced") || "balanced"),
+            disable_particles: !!root.loadValue("weSceneDisableParticles", false),
+            idle_seconds: isNaN(idleParsed) ? 60 : idleParsed
+        };
+    }
+
+    function refreshSceneOptList() {
+        if (sceneOptListProc.running) {
+            sceneOptListProc.running = false;
+        }
+        sceneOptListLoading = true;
+        sceneOptError = "";
+        _sceneOptListPayload = {
+            action: "we_scene_opt_list",
+            workshop_dir: String(root.loadValue("steamWorkshopDir", "") || ""),
+            scene_opt: root.sceneOptConfigPayload()
+        };
+        sceneOptListProc.running = true;
+    }
+
+    function toggleSceneOptRow(sceneItem) {
+        const sid = String(sceneItem && sceneItem.id ? sceneItem.id : "");
+        if (!sid)
+            return;
+        if (sceneOptExpandedId === sid) {
+            sceneOptExpandedId = "";
+            scenePropsTargetId = "";
+            scenePropsList = [];
+            return;
+        }
+        sceneOptExpandedId = sid;
+        scenePropsTargetId = "";
+        scenePropsList = [];
+        scenePropsError = "";
+        const ov = (sceneItem && sceneItem.overrides && typeof sceneItem.overrides === "object")
+            ? sceneItem.overrides
+            : {};
+        sceneOptDraft = {
+            max_dimension: ov.max_dimension !== undefined ? String(ov.max_dimension) : "inherit",
+            fps: ov.fps !== undefined ? String(ov.fps) : "inherit",
+            effect_preset: ov.effect_preset !== undefined ? String(ov.effect_preset) : "inherit",
+            disable_particles: ov.disable_particles !== undefined ? (ov.disable_particles ? "true" : "false") : "inherit",
+            idle_seconds: ov.idle_seconds !== undefined ? String(ov.idle_seconds) : "inherit"
+        };
+    }
+
+    function updateSceneOptDraft(key, val) {
+        const next = Object.assign({}, sceneOptDraft);
+        next[key] = val;
+        sceneOptDraft = next;
+    }
+
+    function saveSceneOptOverride(sceneId, resetAll) {
+        if (!sceneId || sceneOptSaving)
+            return;
+        sceneOptSaving = true;
+        sceneOptError = "";
+        sceneOptStatusMessage = "";
+        if (resetAll) {
+            _sceneOptSavePayload = {
+                action: "we_scene_opt_set",
+                id: String(sceneId),
+                reset: true
+            };
+        } else {
+            const ov = {};
+            if (sceneOptDraft.max_dimension && sceneOptDraft.max_dimension !== "inherit")
+                ov.max_dimension = parseInt(String(sceneOptDraft.max_dimension), 10);
+            if (sceneOptDraft.fps && sceneOptDraft.fps !== "inherit")
+                ov.fps = parseInt(String(sceneOptDraft.fps), 10);
+            if (sceneOptDraft.effect_preset && sceneOptDraft.effect_preset !== "inherit")
+                ov.effect_preset = String(sceneOptDraft.effect_preset);
+            if (sceneOptDraft.disable_particles && sceneOptDraft.disable_particles !== "inherit")
+                ov.disable_particles = sceneOptDraft.disable_particles === "true";
+            if (sceneOptDraft.idle_seconds && sceneOptDraft.idle_seconds !== "inherit")
+                ov.idle_seconds = parseInt(String(sceneOptDraft.idle_seconds), 10);
+            _sceneOptSavePayload = {
+                action: "we_scene_opt_set",
+                id: String(sceneId),
+                reset: false,
+                overrides: ov
+            };
+        }
+        sceneOptSaveProc.running = false;
+        sceneOptSaveProc.running = true;
+    }
+
+    function openScenePropsFor(sceneId) {
+        const sid = String(sceneId || "");
+        if (!sid)
+            return;
+        if (scenePropsTargetId === sid) {
+            scenePropsTargetId = "";
+            scenePropsList = [];
+            return;
+        }
+        scenePropsTargetId = sid;
+        scenePropsLoading = true;
+        scenePropsError = "";
+        scenePropsList = [];
+        scenePropsDraft = ({});
+        _scenePropsPayload = {
+            action: "steam_properties_get",
+            id: sid,
+            workshop_dir: String(root.loadValue("steamWorkshopDir", "") || "")
+        };
+        scenePropsProc.running = false;
+        scenePropsProc.running = true;
+    }
+
+    function updateScenePropDraft(name, val) {
+        const next = Object.assign({}, scenePropsDraft);
+        next[name] = val;
+        scenePropsDraft = next;
+    }
+
+    function saveScenePropsFor(sceneId, resetAll) {
+        if (!sceneId || scenePropsSaving)
+            return;
+        scenePropsSaving = true;
+        scenePropsError = "";
+        _scenePropsPayload = resetAll ? {
+            action: "steam_properties_set",
+            id: String(sceneId),
+            reset: true,
+            workshop_dir: String(root.loadValue("steamWorkshopDir", "") || "")
+        } : {
+            action: "steam_properties_set",
+            id: String(sceneId),
+            reset: false,
+            properties: scenePropsDraft,
+            workshop_dir: String(root.loadValue("steamWorkshopDir", "") || "")
+        };
+        scenePropsProc.running = false;
+        scenePropsProc.running = true;
+    }
+
+    function formatSceneBytes(bytes) {
+        const n = Number(bytes) || 0;
+        if (n <= 0) return "—";
+        if (n < 1024 * 1024) return Math.round(n / 1024) + " KB";
+        if (n < 1024 * 1024 * 1024) return (n / (1024 * 1024)).toFixed(1) + " MB";
+        return (n / (1024 * 1024 * 1024)).toFixed(2) + " GB";
+    }
+
     property bool _imagePickerShowQueued: false
     readonly property string activeCurrentFile: currentWallpaperFile()
     readonly property string resolvedVideoOptDir: resolvedDownloadDir()
@@ -1107,6 +1280,167 @@ PluginSettings {
                 if (exitCode !== 0 && root.weErrorMessage === "") {
                     const err = (weStopStderr.text || "").trim();
                     root.weErrorMessage = err !== "" ? err : ("Failed to stop active scenes (exit " + exitCode + ")");
+                }
+            }
+        }
+
+        Process {
+            id: sceneOptListProc
+            command: ["python3", root.downloaderScript]
+            stdinEnabled: true
+
+            onStarted: {
+                if (root._sceneOptListPayload)
+                    write(JSON.stringify(root._sceneOptListPayload) + "\n");
+            }
+
+            stdout: StdioCollector {
+                onStreamFinished: {
+                    const lines = text.trim().split("\n").filter(l => l.trim() !== "");
+                    if (lines.length === 0) return;
+                    try {
+                        const data = JSON.parse(lines[lines.length - 1]);
+                        if (data.type === "error") {
+                            root.sceneOptError = String(data.message || "Failed to list scenes");
+                            return;
+                        }
+                        if (data.type === "we_scene_opt_list") {
+                            root.sceneOptScenes = data.scenes || [];
+                            root.sceneOptTotal = Number(data.total) || 0;
+                            root.sceneOptCustomCount = Number(data.custom_count) || 0;
+                            root.sceneOptListLoaded = true;
+                            root.sceneOptError = "";
+                        }
+                    } catch (e) {
+                        root.sceneOptError = "Invalid scene optimization list response";
+                    }
+                }
+            }
+
+            stderr: StdioCollector {
+                id: sceneOptListStderr
+            }
+
+            onExited: exitCode => {
+                root.sceneOptListLoading = false;
+                if (exitCode !== 0 && root.sceneOptError === "") {
+                    const err = (sceneOptListStderr.text || "").trim();
+                    root.sceneOptError = err !== "" ? err : ("Failed to list scenes (exit " + exitCode + ")");
+                }
+            }
+        }
+
+        Process {
+            id: sceneOptSaveProc
+            command: ["python3", root.downloaderScript]
+            stdinEnabled: true
+
+            onStarted: {
+                if (root._sceneOptSavePayload)
+                    write(JSON.stringify(root._sceneOptSavePayload) + "\n");
+            }
+
+            stdout: StdioCollector {
+                onStreamFinished: {
+                    const lines = text.trim().split("\n").filter(l => l.trim() !== "");
+                    if (lines.length === 0) return;
+                    try {
+                        const data = JSON.parse(lines[lines.length - 1]);
+                        if (data.type === "error") {
+                            root.sceneOptError = String(data.message || "Failed to save scene override");
+                            return;
+                        }
+                        if (data.type === "done" && data.action === "we_scene_opt_set") {
+                            root.sceneOptStatusMessage = data.reset ? "Scene override reset to global defaults." : "Scene override saved.";
+                            root.saveValue("weSceneOptNonce", Date.now());
+                            if (data.reset) {
+                                root.sceneOptDraft = {
+                                    max_dimension: "inherit",
+                                    fps: "inherit",
+                                    effect_preset: "inherit",
+                                    disable_particles: "inherit",
+                                    idle_seconds: "inherit"
+                                };
+                            }
+                            Qt.callLater(() => root.refreshSceneOptList());
+                        }
+                    } catch (e) {
+                        root.sceneOptError = "Invalid scene override response";
+                    }
+                }
+            }
+
+            stderr: StdioCollector {
+                id: sceneOptSaveStderr
+            }
+
+            onExited: exitCode => {
+                root.sceneOptSaving = false;
+                if (exitCode !== 0 && root.sceneOptError === "") {
+                    const err = (sceneOptSaveStderr.text || "").trim();
+                    root.sceneOptError = err !== "" ? err : ("Failed to save scene override (exit " + exitCode + ")");
+                }
+            }
+        }
+
+        Process {
+            id: scenePropsProc
+            command: ["python3", root.downloaderScript]
+            stdinEnabled: true
+
+            onStarted: {
+                if (root._scenePropsPayload)
+                    write(JSON.stringify(root._scenePropsPayload) + "\n");
+            }
+
+            stdout: StdioCollector {
+                onStreamFinished: {
+                    const lines = text.trim().split("\n").filter(l => l.trim() !== "");
+                    if (lines.length === 0) return;
+                    try {
+                        const data = JSON.parse(lines[lines.length - 1]);
+                        if (data.type === "error") {
+                            root.scenePropsError = String(data.message || "Failed to update scene properties");
+                            return;
+                        }
+                        if (data.type === "steam_properties") {
+                            const props = data.properties || [];
+                            const draft = {};
+                            for (let i = 0; i < props.length; i++) {
+                                draft[props[i].name] = props[i].value;
+                            }
+                            root.scenePropsList = props;
+                            root.scenePropsDraft = draft;
+                            root.scenePropsError = "";
+                        } else if (data.type === "done" && data.action === "steam_properties_set") {
+                            root.sceneOptStatusMessage = data.reset ? "Scene properties reset." : "Scene properties saved.";
+                            root.saveValue("weSceneOptNonce", Date.now());
+                            if (data.reset) {
+                                const sid = String(data.id || "");
+                                Qt.callLater(() => {
+                                    if (root.scenePropsTargetId === sid) {
+                                        root.scenePropsTargetId = "";
+                                        root.openScenePropsFor(sid);
+                                    }
+                                });
+                            }
+                        }
+                    } catch (e) {
+                        root.scenePropsError = "Invalid scene properties response";
+                    }
+                }
+            }
+
+            stderr: StdioCollector {
+                id: scenePropsStderr
+            }
+
+            onExited: exitCode => {
+                root.scenePropsLoading = false;
+                root.scenePropsSaving = false;
+                if (exitCode !== 0 && root.scenePropsError === "") {
+                    const err = (scenePropsStderr.text || "").trim();
+                    root.scenePropsError = err !== "" ? err : ("Scene properties request failed (exit " + exitCode + ")");
                 }
             }
         }
@@ -2991,6 +3325,517 @@ PluginSettings {
                         danger: true
                         visible: root.videoOptBatchBusy
                         onClicked: root.cancelVideoOptBatch()
+                    }
+                }
+            }
+        }
+    }
+
+    CollapsibleSection {
+        id: sceneOptSection
+        title: "Scene Optimization"
+        subtitle: "Global resolution/FPS/effect caps for Wallpaper Engine Scenes, plus per-scene overrides"
+        iconName: "memory"
+        expanded: false
+
+        onExpandedChanged: {
+            if (expanded && !root.sceneOptListLoaded && !root.sceneOptListLoading) {
+                root.refreshSceneOptList();
+            }
+        }
+
+        StyledText {
+            width: parent.width
+            text: "Global defaults apply to all skwd-paper-v2 scenes. Individual overrides below take precedence, and active Power Profiles can cap them further on battery. Note: FPS and project.json properties are independent per monitor; resolution, effect limits, particles, and idle pause merge conservatively when two different scenes run simultaneously."
+            font.pixelSize: Theme.fontSizeSmall
+            color: Theme.surfaceVariantText
+            wrapMode: Text.WordWrap
+        }
+
+        SelectionSetting {
+            settingKey: "weSceneMaxDimension"
+            label: "Global Max Scene Resolution"
+            description: "Caps the scene composition target (longest edge). Lowering from 4096 to 1920 or 1280 cuts GPU fill rate and framebuffer RAM."
+            defaultValue: "1920"
+            options: [
+                { label: "720p (1280)", value: "1280" },
+                { label: "1080p (1920 — Recommended)", value: "1920" },
+                { label: "1440p (2560)", value: "2560" },
+                { label: "Original (4096)", value: "4096" }
+            ]
+        }
+
+        SelectionSetting {
+            settingKey: "weSceneMaxFps"
+            label: "Global Max Scene FPS"
+            description: "Caps both scene composition FPS and per-output Wayland commit rate."
+            defaultValue: "30"
+            options: [
+                { label: "15 FPS (Ultra Low)", value: "15" },
+                { label: "24 FPS (Cinematic)", value: "24" },
+                { label: "30 FPS (Recommended)", value: "30" },
+                { label: "60 FPS (High)", value: "60" }
+            ]
+        }
+
+        SelectionSetting {
+            settingKey: "weSceneEffectLimit"
+            label: "Global Effect Chain Limit"
+            description: "Bounds per-layer shader effect chains and passes inside heavy scenes."
+            defaultValue: "balanced"
+            options: [
+                { label: "Low (4 chains / 6 passes)", value: "low" },
+                { label: "Balanced (6 chains / 8 passes)", value: "balanced" },
+                { label: "Unlimited (Scene defaults)", value: "unlimited" }
+            ]
+        }
+
+        ToggleSetting {
+            settingKey: "weSceneDisableParticles"
+            label: "Disable Particles by Default"
+            description: "Skips particle simulation/rendering inside WE scenes to lower GPU load."
+            defaultValue: false
+        }
+
+        SelectionSetting {
+            settingKey: "weIdlePauseSeconds"
+            label: "Idle Pause Timeout"
+            description: "Pauses rendering after no user input (via ext-idle-notify-v1)."
+            defaultValue: "60"
+            options: [
+                { label: "Off", value: "0" },
+                { label: "30 seconds", value: "30" },
+                { label: "60 seconds (Recommended)", value: "60" },
+                { label: "2 minutes", value: "120" },
+                { label: "5 minutes", value: "300" }
+            ]
+        }
+
+        ToggleSetting {
+            settingKey: "weLowVramMode"
+            label: "Low-VRAM Mode (MSAA Off, Mipmaps Off)"
+            description: "Sets SKWD_PAPER_SCENE_MSAA=0 and SKWD_PAPER_TEX_MIPS=0 on the skwd-paper-v2 daemon (~33% less texture memory on Intel iGPU UMA). Restarts skwd-paper-v2 only when applied."
+            defaultValue: true
+        }
+
+        SelectionSetting {
+            settingKey: "weGpuPreference"
+            label: "GPU / Vulkan ICD Preference"
+            description: "Intel iGPU Only restricts Vulkan ICD discovery to Intel so skwd-wall-vk does not open /dev/nvidia0 or load libnvidia-gpucomp.so, and uses LIBVA_DRIVER_NAME=iHD."
+            defaultValue: "auto-igpu"
+            options: [
+                { label: "Intel iGPU Only (No NVIDIA Wake)", value: "auto-igpu" },
+                { label: "Discrete GPU (Offload System RAM)", value: "discrete" },
+                { label: "System Default", value: "system" }
+            ]
+        }
+
+        Flow {
+            width: parent.width
+            spacing: Theme.spacingS
+
+            DCommon.DButton {
+                text: "Apply to Active Scenes"
+                iconName: "bolt"
+                variant: "filled"
+                onClicked: {
+                    root.sceneOptStatusMessage = "Applying scene optimization settings to active outputs...";
+                    root.saveValue("weSceneOptNonce", Date.now());
+                }
+            }
+
+            DCommon.DButton {
+                text: root.sceneOptListLoading ? "Scanning..." : "Refresh Scenes"
+                iconName: "refresh"
+                variant: "tonal"
+                enabled: !root.sceneOptListLoading
+                onClicked: root.refreshSceneOptList()
+            }
+        }
+
+        StyledText {
+            width: parent.width
+            visible: root.sceneOptStatusMessage !== ""
+            text: root.sceneOptStatusMessage
+            font.pixelSize: Theme.fontSizeSmall
+            color: Theme.primary
+            wrapMode: Text.WordWrap
+        }
+
+        StyledText {
+            width: parent.width
+            visible: root.sceneOptError !== ""
+            text: root.sceneOptError
+            font.pixelSize: Theme.fontSizeSmall
+            color: Theme.error
+            wrapMode: Text.WordWrap
+        }
+
+        Rectangle {
+            width: parent.width
+            implicitHeight: sceneListCol.implicitHeight + Theme.spacingM * 2
+            radius: Theme.cornerRadius
+            color: Theme.cardSurface
+            border.width: 1
+            border.color: Theme.outlineMedium
+
+            Column {
+                id: sceneListCol
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.top: parent.top
+                anchors.margins: Theme.spacingM
+                spacing: Theme.spacingS
+
+                StyledText {
+                    width: parent.width
+                    text: root.sceneOptListLoaded
+                        ? ("Installed Scenes: " + root.sceneOptTotal + " (" + root.sceneOptCustomCount + " customized)")
+                        : (root.sceneOptListLoading ? "Scanning installed Workshop scenes..." : "Click Refresh Scenes to configure individual overrides.")
+                    font.pixelSize: Theme.fontSizeSmall
+                    font.weight: Font.Medium
+                    color: Theme.surfaceText
+                }
+
+                Repeater {
+                    model: root.sceneOptScenes
+
+                    delegate: Rectangle {
+                        id: sceneCard
+                        required property var modelData
+                        readonly property bool isExpanded: root.sceneOptExpandedId === String(modelData.id)
+
+                        width: sceneListCol.width
+                        implicitHeight: sceneCardCol.implicitHeight + Theme.spacingS * 2
+                        radius: Math.max(6, Theme.cornerRadius - 2)
+                        color: isExpanded ? Theme.surfaceContainerHigh : Theme.surfaceContainer
+                        border.width: 1
+                        border.color: modelData.has_opt_override ? Theme.primary : Theme.outlineMedium
+
+                        Column {
+                            id: sceneCardCol
+                            anchors.left: parent.left
+                            anchors.right: parent.right
+                            anchors.top: parent.top
+                            anchors.margins: Theme.spacingS
+                            spacing: Theme.spacingS
+
+                            Row {
+                                width: parent.width
+                                spacing: Theme.spacingS
+
+                                Column {
+                                    width: parent.width - sceneBadge.width - sceneToggleBtn.width - Theme.spacingS * 2
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    spacing: 2
+
+                                    StyledText {
+                                        width: parent.width
+                                        text: String(sceneCard.modelData.title || sceneCard.modelData.id)
+                                        font.pixelSize: Theme.fontSizeSmall
+                                        font.weight: Font.Medium
+                                        color: Theme.surfaceText
+                                        elide: Text.ElideRight
+                                    }
+
+                                    StyledText {
+                                        width: parent.width
+                                        text: "ID " + sceneCard.modelData.id + " · " + root.formatSceneBytes(sceneCard.modelData.pkg_size_bytes)
+                                            + (sceneCard.modelData.has_properties ? " · Editable properties" : "")
+                                        font.pixelSize: Math.max(10, Theme.fontSizeSmall - 1)
+                                        color: Theme.surfaceVariantText
+                                        elide: Text.ElideRight
+                                    }
+                                }
+
+                                Rectangle {
+                                    id: sceneBadge
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    width: sceneBadgeLabel.implicitWidth + 14
+                                    height: 22
+                                    radius: 11
+                                    color: sceneCard.modelData.has_opt_override ? Theme.primary : Theme.surfaceContainerHighest
+
+                                    StyledText {
+                                        id: sceneBadgeLabel
+                                        anchors.centerIn: parent
+                                        text: sceneCard.modelData.has_opt_override ? "Custom" : "Global"
+                                        font.pixelSize: Math.max(10, Theme.fontSizeSmall - 1)
+                                        font.weight: Font.Medium
+                                        color: sceneCard.modelData.has_opt_override ? Theme.primaryText : Theme.surfaceVariantText
+                                    }
+                                }
+
+                                DCommon.DButton {
+                                    id: sceneToggleBtn
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    text: sceneCard.isExpanded ? "Close" : "Tune"
+                                    iconName: sceneCard.isExpanded ? "expand_less" : "tune"
+                                    variant: sceneCard.isExpanded ? "filled" : "outlined"
+                                    buttonHeight: 28
+                                    horizontalPadding: Theme.spacingS
+                                    minimumWidth: 0
+                                    onClicked: root.toggleSceneOptRow(sceneCard.modelData)
+                                }
+                            }
+
+                            Column {
+                                width: parent.width
+                                visible: sceneCard.isExpanded
+                                spacing: Theme.spacingS
+
+                                StyledText {
+                                    width: parent.width
+                                    text: "Max Resolution"
+                                    font.pixelSize: Theme.fontSizeSmall
+                                    color: Theme.surfaceVariantText
+                                }
+                                Flow {
+                                    width: parent.width
+                                    spacing: Theme.spacingXS
+                                    Repeater {
+                                        model: [
+                                            { label: "Inherit", value: "inherit" },
+                                            { label: "720p", value: "1280" },
+                                            { label: "1080p", value: "1920" },
+                                            { label: "1440p", value: "2560" },
+                                            { label: "4096", value: "4096" }
+                                        ]
+                                        delegate: DCommon.DButton {
+                                            required property var modelData
+                                            text: modelData.label
+                                            variant: String(root.sceneOptDraft.max_dimension || "inherit") === modelData.value ? "filled" : "outlined"
+                                            buttonHeight: 26
+                                            horizontalPadding: Theme.spacingS
+                                            minimumWidth: 0
+                                            onClicked: root.updateSceneOptDraft("max_dimension", modelData.value)
+                                        }
+                                    }
+                                }
+
+                                StyledText {
+                                    width: parent.width
+                                    text: "Max FPS (per monitor)"
+                                    font.pixelSize: Theme.fontSizeSmall
+                                    color: Theme.surfaceVariantText
+                                }
+                                Flow {
+                                    width: parent.width
+                                    spacing: Theme.spacingXS
+                                    Repeater {
+                                        model: [
+                                            { label: "Inherit", value: "inherit" },
+                                            { label: "15", value: "15" },
+                                            { label: "24", value: "24" },
+                                            { label: "30", value: "30" },
+                                            { label: "60", value: "60" }
+                                        ]
+                                        delegate: DCommon.DButton {
+                                            required property var modelData
+                                            text: modelData.label
+                                            variant: String(root.sceneOptDraft.fps || "inherit") === modelData.value ? "filled" : "outlined"
+                                            buttonHeight: 26
+                                            horizontalPadding: Theme.spacingS
+                                            minimumWidth: 0
+                                            onClicked: root.updateSceneOptDraft("fps", modelData.value)
+                                        }
+                                    }
+                                }
+
+                                StyledText {
+                                    width: parent.width
+                                    text: "Effect Limits"
+                                    font.pixelSize: Theme.fontSizeSmall
+                                    color: Theme.surfaceVariantText
+                                }
+                                Flow {
+                                    width: parent.width
+                                    spacing: Theme.spacingXS
+                                    Repeater {
+                                        model: [
+                                            { label: "Inherit", value: "inherit" },
+                                            { label: "Low (4/6)", value: "low" },
+                                            { label: "Balanced (6/8)", value: "balanced" },
+                                            { label: "Unlimited", value: "unlimited" }
+                                        ]
+                                        delegate: DCommon.DButton {
+                                            required property var modelData
+                                            text: modelData.label
+                                            variant: String(root.sceneOptDraft.effect_preset || "inherit") === modelData.value ? "filled" : "outlined"
+                                            buttonHeight: 26
+                                            horizontalPadding: Theme.spacingS
+                                            minimumWidth: 0
+                                            onClicked: root.updateSceneOptDraft("effect_preset", modelData.value)
+                                        }
+                                    }
+                                }
+
+                                StyledText {
+                                    width: parent.width
+                                    text: "Particles"
+                                    font.pixelSize: Theme.fontSizeSmall
+                                    color: Theme.surfaceVariantText
+                                }
+                                Flow {
+                                    width: parent.width
+                                    spacing: Theme.spacingXS
+                                    Repeater {
+                                        model: [
+                                            { label: "Inherit", value: "inherit" },
+                                            { label: "Allow", value: "false" },
+                                            { label: "Disable", value: "true" }
+                                        ]
+                                        delegate: DCommon.DButton {
+                                            required property var modelData
+                                            text: modelData.label
+                                            variant: String(root.sceneOptDraft.disable_particles || "inherit") === modelData.value ? "filled" : "outlined"
+                                            buttonHeight: 26
+                                            horizontalPadding: Theme.spacingS
+                                            minimumWidth: 0
+                                            onClicked: root.updateSceneOptDraft("disable_particles", modelData.value)
+                                        }
+                                    }
+                                }
+
+                                StyledText {
+                                    width: parent.width
+                                    text: "Idle Pause"
+                                    font.pixelSize: Theme.fontSizeSmall
+                                    color: Theme.surfaceVariantText
+                                }
+                                Flow {
+                                    width: parent.width
+                                    spacing: Theme.spacingXS
+                                    Repeater {
+                                        model: [
+                                            { label: "Inherit", value: "inherit" },
+                                            { label: "Off", value: "0" },
+                                            { label: "30s", value: "30" },
+                                            { label: "60s", value: "60" },
+                                            { label: "120s", value: "120" },
+                                            { label: "300s", value: "300" }
+                                        ]
+                                        delegate: DCommon.DButton {
+                                            required property var modelData
+                                            text: modelData.label
+                                            variant: String(root.sceneOptDraft.idle_seconds || "inherit") === modelData.value ? "filled" : "outlined"
+                                            buttonHeight: 26
+                                            horizontalPadding: Theme.spacingS
+                                            minimumWidth: 0
+                                            onClicked: root.updateSceneOptDraft("idle_seconds", modelData.value)
+                                        }
+                                    }
+                                }
+
+                                Flow {
+                                    width: parent.width
+                                    spacing: Theme.spacingS
+
+                                    DCommon.DButton {
+                                        text: root.sceneOptSaving ? "Saving..." : "Save Override"
+                                        iconName: "check"
+                                        variant: "filled"
+                                        buttonHeight: 28
+                                        enabled: !root.sceneOptSaving
+                                        onClicked: root.saveSceneOptOverride(sceneCard.modelData.id, false)
+                                    }
+
+                                    DCommon.DButton {
+                                        text: "Reset to Global"
+                                        iconName: "restart_alt"
+                                        variant: "outlined"
+                                        buttonHeight: 28
+                                        enabled: !root.sceneOptSaving
+                                        onClicked: root.saveSceneOptOverride(sceneCard.modelData.id, true)
+                                    }
+
+                                    DCommon.DButton {
+                                        visible: !!sceneCard.modelData.has_properties
+                                        text: root.scenePropsTargetId === String(sceneCard.modelData.id) ? "Hide Scene Properties" : "Edit Scene Properties"
+                                        iconName: "palette"
+                                        variant: "tonal"
+                                        buttonHeight: 28
+                                        onClicked: root.openScenePropsFor(sceneCard.modelData.id)
+                                    }
+                                }
+
+                                Column {
+                                    width: parent.width
+                                    visible: root.scenePropsTargetId === String(sceneCard.modelData.id)
+                                    spacing: Theme.spacingXS
+
+                                    StyledText {
+                                        width: parent.width
+                                        visible: root.scenePropsError !== ""
+                                        text: root.scenePropsError
+                                        font.pixelSize: Theme.fontSizeSmall
+                                        color: Theme.error
+                                        wrapMode: Text.WordWrap
+                                    }
+
+                                    StyledText {
+                                        width: parent.width
+                                        visible: root.scenePropsLoading
+                                        text: "Loading scene properties..."
+                                        font.pixelSize: Theme.fontSizeSmall
+                                        color: Theme.surfaceVariantText
+                                    }
+
+                                    Repeater {
+                                        model: root.scenePropsList
+                                        delegate: Column {
+                                            required property var modelData
+                                            readonly property string pName: String(modelData.name || "")
+                                            readonly property string pType: String(modelData.type || "")
+                                            readonly property var pVal: root.scenePropsDraft[pName] !== undefined ? root.scenePropsDraft[pName] : modelData.value
+                                            width: parent ? parent.width : 200
+                                            spacing: 2
+
+                                            DCommon.DToggle {
+                                                visible: pType === "bool"
+                                                width: parent.width
+                                                text: String(modelData.label || pName)
+                                                checked: !!pVal
+                                                onToggled: checked => root.updateScenePropDraft(pName, checked)
+                                            }
+
+                                            StyledText {
+                                                visible: pType !== "bool"
+                                                width: parent.width
+                                                text: String(modelData.label || pName) + ": " + String(pVal)
+                                                font.pixelSize: Theme.fontSizeSmall
+                                                color: Theme.surfaceText
+                                                elide: Text.ElideRight
+                                            }
+                                        }
+                                    }
+
+                                    Flow {
+                                        width: parent.width
+                                        visible: !root.scenePropsLoading && root.scenePropsList.length > 0
+                                        spacing: Theme.spacingXS
+
+                                        DCommon.DButton {
+                                            text: root.scenePropsSaving ? "Saving..." : "Apply Properties"
+                                            iconName: "check"
+                                            variant: "filled"
+                                            buttonHeight: 26
+                                            enabled: !root.scenePropsSaving
+                                            onClicked: root.saveScenePropsFor(sceneCard.modelData.id, false)
+                                        }
+
+                                        DCommon.DButton {
+                                            text: "Reset Properties"
+                                            iconName: "restart_alt"
+                                            variant: "outlined"
+                                            buttonHeight: 26
+                                            enabled: !root.scenePropsSaving
+                                            onClicked: root.saveScenePropsFor(sceneCard.modelData.id, true)
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }

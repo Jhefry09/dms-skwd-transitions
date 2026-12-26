@@ -10,6 +10,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 import fcntl
 import gzip
+import hashlib
 import ipaddress
 import json
 import math
@@ -2961,6 +2962,391 @@ def we_properties_path(data_dir: Path | None = None) -> Path:
     return plugin_data_dir(data_dir) / "we-properties.json"
 
 
+def we_scene_opt_path(data_dir: Path | None = None) -> Path:
+    return plugin_data_dir(data_dir) / "we-scene-opt.json"
+
+
+def skwd_paper_env_state_path(data_dir: Path | None = None) -> Path:
+    return plugin_data_dir(data_dir) / "skwd-paper-env.json"
+
+
+WE_SCENE_OPT_DIMENSIONS = (1280, 1920, 2560, 4096)
+WE_SCENE_OPT_FPS = (15, 24, 30, 60)
+WE_SCENE_EFFECT_PRESETS: dict[str, tuple[int | None, int | None]] = {
+    "low": (4, 6),
+    "balanced": (6, 8),
+    "unlimited": (None, None),
+}
+WE_SCENE_EFFECT_ORDER: dict[str, int] = {"low": 0, "balanced": 1, "unlimited": 2}
+WE_GPU_PREFERENCES = ("auto-igpu", "discrete", "system")
+WE_SCENE_OPT_DEFAULT: dict[str, Any] = {
+    "max_dimension": 1920,
+    "fps": 30,
+    "effect_preset": "balanced",
+    "disable_particles": False,
+    "idle_seconds": 60,
+}
+
+
+def validate_we_scene_opt_entry(
+    raw: Any,
+    *,
+    allow_inherit: bool = True,
+) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, Any] = {}
+
+    if "max_dimension" in raw:
+        val = raw.get("max_dimension")
+        if val is None or val == "" or (isinstance(val, str) and val.strip().lower() == "inherit"):
+            if not allow_inherit:
+                out["max_dimension"] = WE_SCENE_OPT_DEFAULT["max_dimension"]
+        else:
+            try:
+                num = int(val)
+                num = max(256, min(16384, num))
+                out["max_dimension"] = num
+            except (TypeError, ValueError):
+                pass
+
+    if "fps" in raw:
+        val = raw.get("fps")
+        if val is None or val == "" or (isinstance(val, str) and val.strip().lower() == "inherit"):
+            if not allow_inherit:
+                out["fps"] = WE_SCENE_OPT_DEFAULT["fps"]
+        else:
+            try:
+                num = int(val)
+                num = max(1, min(240, num))
+                out["fps"] = num
+            except (TypeError, ValueError):
+                pass
+
+    if "effect_preset" in raw:
+        val = raw.get("effect_preset")
+        sval = str(val or "").strip().lower() if val is not None else ""
+        if not sval or sval == "inherit":
+            if not allow_inherit:
+                out["effect_preset"] = WE_SCENE_OPT_DEFAULT["effect_preset"]
+        elif sval in WE_SCENE_EFFECT_PRESETS:
+            out["effect_preset"] = sval
+
+    if "disable_particles" in raw:
+        val = raw.get("disable_particles")
+        if val is None or (isinstance(val, str) and val.strip().lower() in ("", "inherit")):
+            if not allow_inherit:
+                out["disable_particles"] = WE_SCENE_OPT_DEFAULT["disable_particles"]
+        elif isinstance(val, bool):
+            out["disable_particles"] = val
+        elif isinstance(val, (int, float)) and val in (0, 1):
+            out["disable_particles"] = bool(val)
+        elif isinstance(val, str) and val.strip().lower() in ("true", "false", "1", "0"):
+            out["disable_particles"] = val.strip().lower() in ("true", "1")
+
+    if "idle_seconds" in raw:
+        val = raw.get("idle_seconds")
+        if val is None or val == "" or (isinstance(val, str) and val.strip().lower() == "inherit"):
+            if not allow_inherit:
+                out["idle_seconds"] = WE_SCENE_OPT_DEFAULT["idle_seconds"]
+        else:
+            try:
+                num = int(val)
+                num = max(0, min(3600, num))
+                out["idle_seconds"] = num
+            except (TypeError, ValueError):
+                pass
+
+    return out
+
+
+def load_we_scene_opt(data_dir: Path | None = None) -> dict[str, dict[str, Any]]:
+    path = we_scene_opt_path(data_dir)
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return {}
+        return {
+            str(k): validate_we_scene_opt_entry(v, allow_inherit=True)
+            for k, v in data.items()
+            if isinstance(v, dict)
+        }
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def save_we_scene_opt(
+    workshop_id: str,
+    entry: dict[str, Any] | None,
+    *,
+    data_dir: Path | None = None,
+) -> dict[str, Any]:
+    clean_id = validate_workshop_id(workshop_id)
+    cleaned = validate_we_scene_opt_entry(entry, allow_inherit=True) if entry else {}
+    target = we_scene_opt_path(data_dir)
+    with _locked_json_file(target):
+        all_opts = load_we_scene_opt(data_dir)
+        if not cleaned:
+            all_opts.pop(clean_id, None)
+        else:
+            all_opts[clean_id] = cleaned
+        _atomic_write_json(target, all_opts)
+    return cleaned
+
+
+def resolve_effective_scene_opt(
+    global_opt: dict[str, Any] | None = None,
+    per_scene_opt: dict[str, Any] | None = None,
+    power_cap: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    eff = dict(WE_SCENE_OPT_DEFAULT)
+    for layer in (global_opt, per_scene_opt):
+        if not layer:
+            continue
+        for k, v in validate_we_scene_opt_entry(layer, allow_inherit=True).items():
+            eff[k] = v
+    if power_cap:
+        cap = validate_we_scene_opt_entry(power_cap, allow_inherit=True)
+        if "max_dimension" in cap:
+            eff["max_dimension"] = min(int(eff["max_dimension"]), int(cap["max_dimension"]))
+        if "fps" in cap:
+            eff["fps"] = min(int(eff["fps"]), int(cap["fps"]))
+        if "effect_preset" in cap:
+            cur_rank = WE_SCENE_EFFECT_ORDER.get(str(eff["effect_preset"]), 1)
+            cap_rank = WE_SCENE_EFFECT_ORDER.get(str(cap["effect_preset"]), 1)
+            if cap_rank < cur_rank:
+                eff["effect_preset"] = cap["effect_preset"]
+        if cap.get("disable_particles"):
+            eff["disable_particles"] = True
+        if "idle_seconds" in cap:
+            cap_idle = int(cap["idle_seconds"])
+            cur_idle = int(eff["idle_seconds"])
+            if cap_idle > 0:
+                eff["idle_seconds"] = cap_idle if cur_idle == 0 else min(cur_idle, cap_idle)
+    return eff
+
+
+def merge_scene_policies(
+    opts_list: list[dict[str, Any]],
+    *,
+    assets_dir: str = "",
+) -> tuple[dict[str, Any], int | None]:
+    scene_policy: dict[str, Any] = {}
+    if assets_dir:
+        scene_policy["assets_dir"] = assets_dir
+    if not opts_list:
+        return scene_policy, None
+    max_dims = [int(o["max_dimension"]) for o in opts_list if "max_dimension" in o]
+    if max_dims:
+        scene_policy["max_dimension"] = min(max_dims)
+    fps_vals = [int(o["fps"]) for o in opts_list if "fps" in o]
+    if fps_vals:
+        scene_policy["fps"] = min(fps_vals)
+    chains_vals: list[int] = []
+    passes_vals: list[int] = []
+    for o in opts_list:
+        preset = str(o.get("effect_preset") or "balanced")
+        ch, pa = WE_SCENE_EFFECT_PRESETS.get(preset, (6, 8))
+        if ch is not None:
+            chains_vals.append(ch)
+        if pa is not None:
+            passes_vals.append(pa)
+    if chains_vals:
+        scene_policy["max_effect_chains"] = min(chains_vals)
+    if passes_vals:
+        scene_policy["max_effect_passes"] = min(passes_vals)
+    if any(bool(o.get("disable_particles", False)) for o in opts_list):
+        scene_policy["disable_particles"] = True
+    idle_vals = [int(o.get("idle_seconds", 0)) for o in opts_list]
+    positive_idles = [v for v in idle_vals if v > 0]
+    merged_idle: int | None
+    if positive_idles:
+        merged_idle = min(positive_idles)
+    elif idle_vals:
+        merged_idle = 0
+    else:
+        merged_idle = None
+    return scene_policy, merged_idle
+
+
+def discover_intel_vulkan_icd(
+    icd_dir: Path = Path("/usr/share/vulkan/icd.d"),
+) -> str | None:
+    if not icd_dir.is_dir():
+        return None
+    preferred = icd_dir / "intel_icd.x86_64.json"
+    if preferred.is_file():
+        return str(preferred)
+    fallback_anv: list[Path] = []
+    fallback_hasvk: list[Path] = []
+    try:
+        for entry in sorted(icd_dir.iterdir(), key=lambda p: p.name):
+            if not entry.is_file() or not entry.name.endswith(".json"):
+                continue
+            low = entry.name.lower()
+            if "intel" not in low:
+                continue
+            if "i686" in low:
+                continue
+            if "hasvk" in low:
+                fallback_hasvk.append(entry)
+            else:
+                fallback_anv.append(entry)
+    except OSError:
+        return None
+    if fallback_anv:
+        return str(fallback_anv[0])
+    if fallback_hasvk:
+        return str(fallback_hasvk[0])
+    return None
+
+
+def build_skwd_paper_env(
+    daemon_env: dict[str, Any] | None,
+    *,
+    base_env: dict[str, str] | None = None,
+    icd_dir: Path = Path("/usr/share/vulkan/icd.d"),
+) -> tuple[dict[str, str], str]:
+    env = dict(os.environ if base_env is None else base_env)
+    cfg = daemon_env if isinstance(daemon_env, dict) else {}
+    low_vram = bool(cfg.get("low_vram", True))
+    gpu_pref = str(cfg.get("gpu_preference") or "auto-igpu").strip().lower()
+    if gpu_pref not in WE_GPU_PREFERENCES:
+        gpu_pref = "auto-igpu"
+
+    applied: dict[str, str] = {}
+    if low_vram:
+        env["SKWD_PAPER_SCENE_MSAA"] = "0"
+        env["SKWD_PAPER_TEX_MIPS"] = "0"
+        applied["SKWD_PAPER_SCENE_MSAA"] = "0"
+        applied["SKWD_PAPER_TEX_MIPS"] = "0"
+    else:
+        env.pop("SKWD_PAPER_SCENE_MSAA", None)
+        env.pop("SKWD_PAPER_TEX_MIPS", None)
+
+    intel_icd = discover_intel_vulkan_icd(icd_dir) if gpu_pref == "auto-igpu" else None
+    if gpu_pref == "auto-igpu":
+        if intel_icd:
+            env["VK_ICD_FILENAMES"] = intel_icd
+            env["VK_DRIVER_FILES"] = intel_icd
+            applied["VK_ICD_FILENAMES"] = intel_icd
+            applied["VK_DRIVER_FILES"] = intel_icd
+        env["SKWD_VK_DEVICE"] = "integrated"
+        env["LIBVA_DRIVER_NAME"] = "iHD"
+        applied["SKWD_VK_DEVICE"] = "integrated"
+        applied["LIBVA_DRIVER_NAME"] = "iHD"
+    elif gpu_pref == "discrete":
+        env.pop("VK_ICD_FILENAMES", None)
+        env.pop("VK_DRIVER_FILES", None)
+        env["SKWD_VK_DEVICE"] = "discrete"
+        applied["SKWD_VK_DEVICE"] = "discrete"
+    else:
+        env.pop("SKWD_VK_DEVICE", None)
+
+    fp_payload = json.dumps(
+        {"low_vram": low_vram, "gpu_preference": gpu_pref, "env": applied},
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    fingerprint = hashlib.sha256(fp_payload.encode("utf-8")).hexdigest()[:16]
+    return env, fingerprint
+
+
+def _load_skwd_paper_env_fingerprint(data_dir: Path | None = None) -> str:
+    path = skwd_paper_env_state_path(data_dir)
+    if not path.is_file():
+        return ""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return str(data.get("fingerprint") or "") if isinstance(data, dict) else ""
+    except (OSError, json.JSONDecodeError):
+        return ""
+
+
+def _save_skwd_paper_env_fingerprint(
+    fingerprint: str,
+    *,
+    data_dir: Path | None = None,
+) -> None:
+    _atomic_write_json(skwd_paper_env_state_path(data_dir), {"fingerprint": fingerprint})
+
+
+def _find_skwd_paper_daemon_pids() -> list[int]:
+    my_uid = os.getuid()
+    pids: list[int] = []
+    proc_root = Path("/proc")
+    if not proc_root.is_dir():
+        return pids
+    try:
+        entries = list(proc_root.iterdir())
+    except OSError:
+        return pids
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        if pid == os.getpid():
+            continue
+        try:
+            st = entry.stat()
+            if st.st_uid != my_uid:
+                continue
+            raw_cmd = (entry / "cmdline").read_bytes()
+        except OSError:
+            continue
+        parts = [p.decode("utf-8", errors="ignore") for p in raw_cmd.split(b"\x00") if p]
+        if len(parts) >= 2 and os.path.basename(parts[0]) in ("skwd-paper-v2", "skwd-paper") and "serve" in parts[1:]:
+            pids.append(pid)
+    return pids
+
+
+def _restart_skwd_paper_if_env_changed(
+    paper_bin: str,
+    sock: str,
+    fingerprint: str,
+    *,
+    data_dir: Path | None = None,
+    run_cmd: Callable[..., Any] = subprocess.run,
+    env: dict[str, str] | None = None,
+    wait_fn: Callable[[float], None] = time.sleep,
+) -> bool:
+    prev_fp = _load_skwd_paper_env_fingerprint(data_dir)
+    if prev_fp == fingerprint:
+        return False
+    restarted = False
+    if _is_unix_socket(sock):
+        restarted = True
+        try:
+            run_cmd(
+                [paper_bin, "stop"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
+        for _ in range(5):
+            if not _is_unix_socket(sock):
+                break
+            wait_fn(0.1)
+        if _is_unix_socket(sock) and run_cmd is subprocess.run:
+            for pid in _find_skwd_paper_daemon_pids():
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                except OSError:
+                    continue
+            for _ in range(20):
+                if not _is_unix_socket(sock):
+                    break
+                wait_fn(0.1)
+    _save_skwd_paper_env_fingerprint(fingerprint, data_dir=data_dir)
+    return restarted
+
+
 def load_we_properties(data_dir: Path | None = None) -> dict[str, dict[str, Any]]:
     path = we_properties_path(data_dir)
     if not path.is_file():
@@ -5625,6 +6011,7 @@ def handle_steam_delete(
 
     remove_we_index(workshop_id, data_dir=data_dir)
     save_we_properties(workshop_id, None, data_dir=data_dir)
+    save_we_scene_opt(workshop_id, None, data_dir=data_dir)
 
     managed_roots = [
         steamcmd_download_root(data_dir) / "steamapps" / "workshop" / "content" / STEAM_APP_ID,
@@ -5667,6 +6054,115 @@ def handle_steam_delete(
         "deleted_dirs": deleted_dirs,
         "stopped_outputs": stopped_outputs,
         "steam_subscribed": still_local,
+    }
+
+
+def _extract_workshop_id_from_source_path(src_path: str) -> str:
+    clean = str(src_path or "").rstrip("/")
+    if not clean:
+        return ""
+    base = os.path.basename(clean)
+    if WORKSHOP_ID_RE.fullmatch(base) and base.lstrip("0") != "":
+        return base
+    return ""
+
+
+def _dir_size_bytes(path: Path) -> int:
+    pkg = path / "scene.pkg"
+    if pkg.is_file():
+        try:
+            return pkg.stat().st_size
+        except OSError:
+            pass
+    total = 0
+    try:
+        for entry in path.iterdir():
+            if entry.is_file():
+                try:
+                    total += entry.stat().st_size
+                except OSError:
+                    continue
+    except OSError:
+        return 0
+    return total
+
+
+def handle_we_scene_opt_list(
+    request: dict[str, Any],
+    *,
+    data_dir: Path | None = None,
+) -> dict[str, Any]:
+    workshop_dir = str(request.get("workshop_dir") or "").strip()
+    global_opt = request.get("scene_opt") if isinstance(request.get("scene_opt"), dict) else {}
+    saved_opts = load_we_scene_opt(data_dir)
+    saved_props = load_we_properties(data_dir)
+    local_items = scan_local_workshop_items(workshop_dir, data_dir=data_dir)
+    index = load_we_index(data_dir)
+
+    scenes: list[dict[str, Any]] = []
+    for item_id, info in sorted(local_items.items(), key=lambda kv: (kv[1].get("title") or kv[0]).lower()):
+        if info.get("we_type") != "scene":
+            continue
+        item_dir = Path(str(info.get("item_dir") or ""))
+        pkg_size = int(info.get("file_size") or 0)
+        if pkg_size <= 0 and item_dir.is_dir():
+            pkg_size = _dir_size_bytes(item_dir)
+        has_props = False
+        try:
+            resolved_dir = Path(str(info.get("resolved_dir") or item_dir))
+            doc = read_we_project(resolved_dir)
+            general = doc.get("general")
+            if isinstance(general, dict) and isinstance(general.get("properties"), dict):
+                has_props = len(general["properties"]) > 0
+        except (DownloaderError, OSError):
+            has_props = False
+        overrides = saved_opts.get(item_id, {})
+        effective = resolve_effective_scene_opt(global_opt, overrides, None)
+        idx_entry = index.get(item_id) if isinstance(index.get(item_id), dict) else {}
+        preview_path = str(idx_entry.get("bridge_path") or info.get("preview_path") or "")
+        scenes.append({
+            "id": item_id,
+            "title": str(info.get("title") or f"Workshop {item_id}"),
+            "preview_path": preview_path,
+            "pkg_size_bytes": pkg_size,
+            "has_properties": has_props,
+            "has_prop_overrides": bool(saved_props.get(item_id)),
+            "has_opt_override": bool(overrides),
+            "overrides": overrides,
+            "effective": effective,
+        })
+
+    return {
+        "type": "we_scene_opt_list",
+        "total": len(scenes),
+        "custom_count": sum(1 for s in scenes if s["has_opt_override"]),
+        "scenes": scenes,
+    }
+
+
+def handle_we_scene_opt_set(
+    request: dict[str, Any],
+    *,
+    data_dir: Path | None = None,
+) -> dict[str, Any]:
+    workshop_id = validate_workshop_id(request.get("id"))
+    if bool(request.get("reset", False)):
+        save_we_scene_opt(workshop_id, None, data_dir=data_dir)
+        return {
+            "type": "done",
+            "action": "we_scene_opt_set",
+            "id": workshop_id,
+            "reset": True,
+            "overrides": {},
+        }
+    raw_overrides = request.get("overrides") if isinstance(request.get("overrides"), dict) else {}
+    saved = save_we_scene_opt(workshop_id, raw_overrides, data_dir=data_dir)
+    return {
+        "type": "done",
+        "action": "we_scene_opt_set",
+        "id": workshop_id,
+        "reset": False,
+        "overrides": saved,
     }
 
 
@@ -5728,6 +6224,143 @@ def handle_we_control(
             "dim": dim,
         }
 
+    if command == "reapply_active":
+        paper_bin = find_skwd_paper_bin(data_dir=data_dir, which=which)
+        if not paper_bin:
+            return {"type": "done", "reapplied": False, "reason": "skwd_paper_missing"}
+        if not _is_unix_socket(sock):
+            return {"type": "done", "reapplied": False, "reason": "not_running"}
+        workshop_dir = str(request.get("workshop_dir") or "").strip()
+        global_scene_opt = request.get("scene_opt") if isinstance(request.get("scene_opt"), dict) else None
+        power_scene_cap = request.get("power_scene_cap") if isinstance(request.get("power_scene_cap"), dict) else None
+        daemon_env_cfg = request.get("daemon_env") if isinstance(request.get("daemon_env"), dict) else None
+        video_max_fps_raw = request.get("video_max_fps")
+        video_idle_raw = request.get("video_idle_seconds")
+        child_env, env_fp = build_skwd_paper_env(daemon_env_cfg) if daemon_env_cfg is not None else (None, "")
+        resolved_assets_dir = (
+            (discover_we_assets_dir(workshop_dir) or "")
+            if assets_dir is None
+            else str(assets_dir).strip()
+        )
+        surface_namespace = _validate_surface_namespace(request.get("surface_namespace"))
+        saved_scene_opts = load_we_scene_opt(data_dir)
+        saved_props_all = load_we_properties(data_dir)
+
+        with _locked_file(we_control_lock_path(data_dir)):
+            try:
+                status_proc = run_cmd(
+                    [paper_bin, "status"],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                    check=False,
+                )
+                payload = json.loads((status_proc.stdout or "").strip() or "{}") if status_proc.returncode == 0 else {}
+            except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
+                payload = {}
+            raw_assignments = ((payload.get("result") or {}).get("assignments")) if isinstance(payload, dict) else None
+            if not isinstance(raw_assignments, list) or not raw_assignments:
+                return {"type": "done", "reapplied": False, "reason": "no_active_assignments"}
+
+            rebuilt: list[dict[str, Any]] = []
+            we_opts_list: list[dict[str, Any]] = []
+            output_fps: dict[str, int] = {}
+            allowed_keys = ("fill_mode", "background", "mute", "volume", "system_audio", "layer")
+            for item in raw_assignments:
+                if not isinstance(item, dict) or not isinstance(item.get("source"), dict):
+                    continue
+                src = dict(item["source"])
+                outs = [str(o) for o in (item.get("outputs") or []) if str(o).strip()]
+                if not outs:
+                    continue
+                kind = str(src.get("kind") or "").lower()
+                if kind == "we":
+                    wid = _extract_workshop_id_from_source_path(str(src.get("path") or ""))
+                    if wid and saved_props_all.get(wid):
+                        src["properties"] = saved_props_all[wid]
+                    if global_scene_opt is not None or wid in saved_scene_opts or power_scene_cap is not None:
+                        eff = resolve_effective_scene_opt(global_scene_opt, saved_scene_opts.get(wid), power_scene_cap)
+                        we_opts_list.append(eff)
+                        for o in outs:
+                            output_fps[o] = int(eff["fps"])
+                elif kind == "video" and video_max_fps_raw is not None:
+                    try:
+                        vfps = int(video_max_fps_raw)
+                        if vfps > 0:
+                            for o in outs:
+                                output_fps[o] = max(1, min(240, vfps))
+                    except (TypeError, ValueError):
+                        pass
+                entry: dict[str, Any] = {"outputs": outs, "source": src}
+                for key in allowed_keys:
+                    if key in item and item[key] is not None:
+                        entry[key] = item[key]
+                rebuilt.append(entry)
+
+            if not rebuilt:
+                return {"type": "done", "reapplied": False, "reason": "no_valid_assignments"}
+
+            policy: dict[str, Any] = {}
+            if we_opts_list:
+                scene_policy, merged_idle = merge_scene_policies(we_opts_list, assets_dir=resolved_assets_dir)
+                if scene_policy:
+                    policy["scene"] = scene_policy
+                if merged_idle is not None:
+                    policy["idle_seconds"] = merged_idle
+            elif resolved_assets_dir and any(str(a["source"].get("kind") or "").lower() == "we" for a in rebuilt):
+                policy["scene"] = {"assets_dir": resolved_assets_dir}
+            if video_idle_raw is not None and "idle_seconds" not in policy:
+                try:
+                    vidle = max(0, min(3600, int(video_idle_raw)))
+                    policy["idle_seconds"] = vidle
+                except (TypeError, ValueError):
+                    pass
+            if output_fps:
+                policy["output_fps"] = output_fps
+            if surface_namespace:
+                surface_blur = _validate_surface_pct(request.get("surface_blur", 0), "blur")
+                surface_dim = _validate_surface_pct(request.get("surface_dim", 0), "dim")
+                policy["surface"] = {
+                    "namespace": surface_namespace,
+                    "blur": surface_blur,
+                    "dim": surface_dim,
+                }
+
+            restarted = False
+            if daemon_env_cfg is not None:
+                restarted = _restart_skwd_paper_if_env_changed(
+                    paper_bin, sock, env_fp, data_dir=data_dir, run_cmd=run_cmd, env=child_env
+                )
+
+            manifest: dict[str, Any] = {"assignments": rebuilt, "replace_all": True}
+            if policy:
+                manifest["policy"] = policy
+            cmd_kwargs: dict[str, Any] = {
+                "input": json.dumps(manifest, separators=(",", ":"), ensure_ascii=False),
+                "capture_output": True,
+                "text": True,
+                "timeout": 25,
+                "check": False,
+            }
+            if child_env is not None:
+                cmd_kwargs["env"] = child_env
+            proc = run_cmd([paper_bin, "apply", "--manifest", "-"], **cmd_kwargs)
+            if proc.returncode != 0:
+                err_detail = (proc.stderr or proc.stdout or "").strip()[:300]
+                return {
+                    "type": "error",
+                    "code": "skwd_paper_apply_failed",
+                    "command": "reapply_active",
+                    "message": f"skwd-paper failed ({proc.returncode}): {err_detail or 'unknown error'}",
+                }
+            return {
+                "type": "done",
+                "reapplied": True,
+                "count": len(rebuilt),
+                "daemon_restarted": restarted,
+            }
+
     if command == "apply":
         output = validate_output_name(str(request.get("output") or ""), allow_empty=False)
         workshop_id = validate_workshop_id(request.get("workshop_id"))
@@ -5736,6 +6369,10 @@ def handle_we_control(
             layer = "background"
         mute = bool(request.get("mute", True))
         workshop_dir = str(request.get("workshop_dir") or "").strip()
+        global_scene_opt = request.get("scene_opt") if isinstance(request.get("scene_opt"), dict) else None
+        power_scene_cap = request.get("power_scene_cap") if isinstance(request.get("power_scene_cap"), dict) else None
+        daemon_env_cfg = request.get("daemon_env") if isinstance(request.get("daemon_env"), dict) else None
+        child_env, env_fp = build_skwd_paper_env(daemon_env_cfg) if daemon_env_cfg is not None else (None, "")
 
         paper_bin = find_skwd_paper_bin(data_dir=data_dir, which=which)
         if not paper_bin:
@@ -5760,28 +6397,62 @@ def handle_we_control(
             raise DownloaderError(f"Workshop item {workshop_id} is not a valid Scene wallpaper")
 
         saved_props = load_we_properties(data_dir).get(workshop_id, {})
+        saved_scene_opts = load_we_scene_opt(data_dir)
+        per_scene_override = saved_scene_opts.get(workshop_id)
+        use_scene_opt = global_scene_opt is not None or per_scene_override is not None or power_scene_cap is not None
+        target_eff_opt = (
+            resolve_effective_scene_opt(global_scene_opt, per_scene_override, power_scene_cap)
+            if use_scene_opt
+            else None
+        )
         resolved_assets_dir = (
             (discover_we_assets_dir(workshop_dir) or "")
             if assets_dir is None
             else str(assets_dir).strip()
         )
         surface_namespace = _validate_surface_namespace(request.get("surface_namespace"))
-        policy: dict[str, Any] = {}
-        if resolved_assets_dir:
-            policy["scene"] = {"assets_dir": resolved_assets_dir}
-        if surface_namespace:
-            surface_blur = _validate_surface_pct(request.get("surface_blur", 0), "blur")
-            surface_dim = _validate_surface_pct(request.get("surface_dim", 0), "dim")
-            policy["surface"] = {
-                "namespace": surface_namespace,
-                "blur": surface_blur,
-                "dim": surface_dim,
-            }
+
+        def _build_policy(extra_assignments: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+            pol: dict[str, Any] = {}
+            we_opts: list[dict[str, Any]] = []
+            out_fps: dict[str, int] = {}
+            if target_eff_opt is not None:
+                we_opts.append(target_eff_opt)
+                out_fps[output] = int(target_eff_opt["fps"])
+            for ex in extra_assignments or []:
+                ex_src = ex.get("source") if isinstance(ex.get("source"), dict) else {}
+                if str(ex_src.get("kind") or "").lower() == "we":
+                    ex_id = _extract_workshop_id_from_source_path(str(ex_src.get("path") or ""))
+                    if global_scene_opt is not None or ex_id in saved_scene_opts or power_scene_cap is not None:
+                        ex_eff = resolve_effective_scene_opt(global_scene_opt, saved_scene_opts.get(ex_id), power_scene_cap)
+                        we_opts.append(ex_eff)
+                        for ex_out in ex.get("outputs") or []:
+                            out_fps[str(ex_out)] = int(ex_eff["fps"])
+            if we_opts:
+                scene_pol, merged_idle = merge_scene_policies(we_opts, assets_dir=resolved_assets_dir)
+                if scene_pol:
+                    pol["scene"] = scene_pol
+                if merged_idle is not None:
+                    pol["idle_seconds"] = merged_idle
+            elif resolved_assets_dir:
+                pol["scene"] = {"assets_dir": resolved_assets_dir}
+            if out_fps:
+                pol["output_fps"] = out_fps
+            if surface_namespace:
+                surface_blur = _validate_surface_pct(request.get("surface_blur", 0), "blur")
+                surface_dim = _validate_surface_pct(request.get("surface_dim", 0), "dim")
+                pol["surface"] = {
+                    "namespace": surface_namespace,
+                    "blur": surface_blur,
+                    "dim": surface_dim,
+                }
+            return pol
 
         def _invoke_apply(
             extra_assignments: list[dict[str, Any]] | None = None,
             replace_all: bool = False,
         ) -> Any:
+            policy = _build_policy(extra_assignments)
             if policy or replace_all or extra_assignments:
                 source_obj: dict[str, Any] = {"kind": "we", "path": info["item_dir"]}
                 if saved_props:
@@ -5798,13 +6469,18 @@ def handle_we_control(
                 }
                 if policy:
                     manifest["policy"] = policy
+                cmd_kwargs: dict[str, Any] = {
+                    "input": json.dumps(manifest, separators=(",", ":"), ensure_ascii=False),
+                    "capture_output": True,
+                    "text": True,
+                    "timeout": 20,
+                    "check": False,
+                }
+                if child_env is not None:
+                    cmd_kwargs["env"] = child_env
                 return run_cmd(
                     [paper_bin, "apply", "--manifest", "-"],
-                    input=json.dumps(manifest, separators=(",", ":"), ensure_ascii=False),
-                    capture_output=True,
-                    text=True,
-                    timeout=20,
-                    check=False,
+                    **cmd_kwargs,
                 )
 
             argv = [
@@ -5823,20 +6499,36 @@ def handle_we_control(
                 argv.extend(
                     ["--properties", json.dumps(saved_props, separators=(",", ":"), ensure_ascii=False)]
                 )
-            return run_cmd(
-                argv,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                timeout=20,
-                check=False,
-            )
+            cmd_kwargs = {
+                "stdin": subprocess.DEVNULL,
+                "capture_output": True,
+                "text": True,
+                "timeout": 20,
+                "check": False,
+            }
+            if child_env is not None:
+                cmd_kwargs["env"] = child_env
+            return run_cmd(argv, **cmd_kwargs)
 
         with _locked_file(we_control_lock_path(data_dir)):
-            proc = _invoke_apply()
+            daemon_restarted = False
+            preserved_before_restart: list[dict[str, Any]] | None = None
+            if daemon_env_cfg is not None:
+                prev_fp = _load_skwd_paper_env_fingerprint(data_dir)
+                if prev_fp != env_fp and _is_unix_socket(sock):
+                    preserved_before_restart = _build_preserved_paper_assignments(
+                        paper_bin, output, run_cmd=run_cmd
+                    )
+                daemon_restarted = _restart_skwd_paper_if_env_changed(
+                    paper_bin, sock, env_fp, data_dir=data_dir, run_cmd=run_cmd, env=child_env
+                )
+            if daemon_restarted and preserved_before_restart:
+                proc = _invoke_apply(extra_assignments=preserved_before_restart, replace_all=True)
+            else:
+                proc = _invoke_apply()
             if (
                 proc.returncode != 0
-                and policy
+                and _build_policy()
                 and "changing renderer policy requires replace_all"
                 in (proc.stderr or proc.stdout or "").lower()
                 and _is_unix_socket(sock)
@@ -5889,6 +6581,8 @@ def handle_we_control(
             "workshop_id": workshop_id,
             "assets_dir": resolved_assets_dir,
             "surface_namespace": surface_namespace,
+            "daemon_restarted": daemon_restarted,
+            "effective_scene_opt": target_eff_opt,
         }
 
     raise DownloaderError(f"Unsupported we_control command: {command or 'empty'}")
@@ -5933,6 +6627,10 @@ def dispatch(
         return handle_steam_properties_get(request)
     if action == "steam_properties_set":
         return handle_steam_properties_set(request)
+    if action == "we_scene_opt_list":
+        return handle_we_scene_opt_list(request)
+    if action == "we_scene_opt_set":
+        return handle_we_scene_opt_set(request)
     if action == "we_control":
         return handle_we_control(request)
     raise DownloaderError(f"Unsupported action: {action or 'empty'}")

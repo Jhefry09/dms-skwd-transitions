@@ -4355,6 +4355,173 @@ class CodeRabbitAuditFixesTests(unittest.TestCase):
             finally:
                 sock_server.close()
 
+    def test_we_scene_opt_crud_and_cascade(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "data"
+            ws_dir = root / "workshop"
+            scene_dir = ws_dir / "3354366708"
+            scene_dir.mkdir(parents=True)
+            (scene_dir / "scene.pkg").write_bytes(b"x" * 2048)
+            (scene_dir / "project.json").write_text(
+                json.dumps({
+                    "title": "Test Scene",
+                    "type": "scene",
+                    "file": "scene.pkg",
+                    "general": {"properties": {"clock": {"type": "bool", "value": True}}},
+                }),
+                encoding="utf-8",
+            )
+
+            # Set per-scene override (fps=60, dim=2560, particles=False)
+            saved = wd.handle_we_scene_opt_set(
+                {
+                    "id": "3354366708",
+                    "overrides": {
+                        "max_dimension": 2560,
+                        "fps": 60,
+                        "effect_preset": "unlimited",
+                        "disable_particles": False,
+                        "idle_seconds": 0,
+                    },
+                },
+                data_dir=data_dir,
+            )
+            self.assertFalse(saved["reset"])
+            self.assertEqual(saved["overrides"]["max_dimension"], 2560)
+            self.assertEqual(saved["overrides"]["fps"], 60)
+
+            # List reflects override, pkg size, and has_properties
+            listed = wd.handle_we_scene_opt_list(
+                {
+                    "workshop_dir": str(ws_dir),
+                    "scene_opt": {"max_dimension": 1920, "fps": 30, "effect_preset": "balanced", "idle_seconds": 60},
+                },
+                data_dir=data_dir,
+            )
+            self.assertEqual(listed["total"], 1)
+            self.assertEqual(listed["custom_count"], 1)
+            entry = listed["scenes"][0]
+            self.assertTrue(entry["has_opt_override"])
+            self.assertTrue(entry["has_properties"])
+            self.assertEqual(entry["pkg_size_bytes"], 2048)
+            self.assertEqual(entry["effective"]["max_dimension"], 2560)
+            self.assertEqual(entry["effective"]["fps"], 60)
+
+            # Power cap strictly caps per-scene overrides
+            capped = wd.resolve_effective_scene_opt(
+                {"max_dimension": 1920, "fps": 30, "effect_preset": "balanced", "idle_seconds": 60},
+                entry["overrides"],
+                {"max_dimension": 1280, "fps": 24, "effect_preset": "low", "disable_particles": True, "idle_seconds": 30},
+            )
+            self.assertEqual(capped["max_dimension"], 1280)
+            self.assertEqual(capped["fps"], 24)
+            self.assertEqual(capped["effect_preset"], "low")
+            self.assertTrue(capped["disable_particles"])
+            self.assertEqual(capped["idle_seconds"], 30)
+
+            # Reset removes override cleanly
+            reset_res = wd.handle_we_scene_opt_set({"id": "3354366708", "reset": True}, data_dir=data_dir)
+            self.assertTrue(reset_res["reset"])
+            self.assertEqual(wd.load_we_scene_opt(data_dir), {})
+
+    def test_build_skwd_paper_env_modes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            icd_dir = Path(tmp)
+            intel_icd = icd_dir / "intel_icd.x86_64.json"
+            intel_icd.write_text("{}", encoding="utf-8")
+            base = {"PATH": "/usr/bin", "LIBVA_DRIVER_NAME": "nvidia"}
+
+            env_igpu, fp_igpu = wd.build_skwd_paper_env(
+                {"low_vram": True, "gpu_preference": "auto-igpu"},
+                base_env=base,
+                icd_dir=icd_dir,
+            )
+            self.assertEqual(env_igpu["SKWD_PAPER_SCENE_MSAA"], "0")
+            self.assertEqual(env_igpu["SKWD_PAPER_TEX_MIPS"], "0")
+            self.assertEqual(env_igpu["VK_ICD_FILENAMES"], str(intel_icd))
+            self.assertEqual(env_igpu["VK_DRIVER_FILES"], str(intel_icd))
+            self.assertEqual(env_igpu["SKWD_VK_DEVICE"], "integrated")
+            self.assertEqual(env_igpu["LIBVA_DRIVER_NAME"], "iHD")
+
+            env_disc, fp_disc = wd.build_skwd_paper_env(
+                {"low_vram": False, "gpu_preference": "discrete"},
+                base_env={"VK_ICD_FILENAMES": str(intel_icd), "SKWD_PAPER_SCENE_MSAA": "0"},
+                icd_dir=icd_dir,
+            )
+            self.assertNotIn("SKWD_PAPER_SCENE_MSAA", env_disc)
+            self.assertNotIn("SKWD_PAPER_TEX_MIPS", env_disc)
+            self.assertNotIn("VK_ICD_FILENAMES", env_disc)
+            self.assertEqual(env_disc["SKWD_VK_DEVICE"], "discrete")
+            self.assertNotEqual(fp_igpu, fp_disc)
+
+    def test_we_control_reapply_active_merges_dual_monitor_scene_policies(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "data"
+            ws_dir = root / "workshop"
+            for sid in ("111111", "222222"):
+                sd = ws_dir / sid
+                sd.mkdir(parents=True)
+                (sd / "project.json").write_text(json.dumps({"title": f"S{sid}", "type": "scene", "file": "scene.json"}), encoding="utf-8")
+            wd.save_we_scene_opt("111111", {"max_dimension": 2560, "fps": 60, "effect_preset": "unlimited", "idle_seconds": 120}, data_dir=data_dir)
+            wd.save_we_scene_opt("222222", {"max_dimension": 1280, "fps": 24, "effect_preset": "low", "disable_particles": True, "idle_seconds": 30}, data_dir=data_dir)
+            sock_path = root / "paper.sock"
+            sock_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                sock_srv.bind(str(sock_path))
+                captured_manifest: dict[str, object] = {}
+                captured_env: dict[str, str] = {}
+                calls: list[list[str]] = []
+
+                def fake_run(argv: list[str], **kwargs):
+                    calls.append(argv)
+                    if len(argv) > 1 and argv[1] == "status":
+                        return _FakeCompletedProcess(0, stdout=json.dumps({
+                            "result": {
+                                "assignments": [
+                                    {"outputs": ["HDMI-A-5"], "source": {"kind": "we", "path": str(ws_dir / "111111")}, "mute": True, "layer": "background"},
+                                    {"outputs": ["eDP-1"], "source": {"kind": "we", "path": str(ws_dir / "222222")}, "mute": True, "layer": "background"},
+                                ]
+                            }
+                        }))
+                    if len(argv) > 1 and argv[1] == "apply":
+                        captured_manifest.update(json.loads(kwargs["input"]))
+                        if "env" in kwargs and isinstance(kwargs["env"], dict):
+                            captured_env.update(kwargs["env"])
+                    return _FakeCompletedProcess(0)
+
+                res = wd.handle_we_control(
+                    {
+                        "command": "reapply_active",
+                        "workshop_dir": str(ws_dir),
+                        "scene_opt": {"max_dimension": 1920, "fps": 30, "effect_preset": "balanced", "idle_seconds": 60},
+                        "daemon_env": {"low_vram": True, "gpu_preference": "auto-igpu"},
+                    },
+                    data_dir=data_dir,
+                    which=lambda n: "/usr/bin/skwd-paper-v2" if n == "skwd-paper-v2" else None,
+                    run_cmd=fake_run,
+                    socket_path=str(sock_path),
+                    assets_dir="/tmp/assets",
+                )
+                self.assertTrue(res["reapplied"])
+                self.assertTrue(res["daemon_restarted"])
+                self.assertTrue(captured_manifest["replace_all"])
+                pol = captured_manifest["policy"]
+                self.assertEqual(pol["output_fps"], {"HDMI-A-5": 60, "eDP-1": 24})
+                self.assertEqual(pol["scene"]["max_dimension"], 1280)
+                self.assertEqual(pol["scene"]["fps"], 24)
+                self.assertEqual(pol["scene"]["max_effect_chains"], 4)
+                self.assertEqual(pol["scene"]["max_effect_passes"], 6)
+                self.assertTrue(pol["scene"]["disable_particles"])
+                self.assertEqual(pol["idle_seconds"], 30)
+                self.assertEqual(captured_env.get("SKWD_PAPER_SCENE_MSAA"), "0")
+                self.assertEqual(captured_env.get("SKWD_PAPER_TEX_MIPS"), "0")
+                self.assertEqual(captured_env.get("LIBVA_DRIVER_NAME"), "iHD")
+                self.assertTrue(any(len(c) > 1 and c[1] == "stop" for c in calls))
+            finally:
+                sock_srv.close()
+
 
 if __name__ == "__main__":
     unittest.main()

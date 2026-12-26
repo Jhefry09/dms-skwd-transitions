@@ -14,9 +14,9 @@ Base commit: `d4be071` | Forecast: ~1200-1800 authored changed lines across 5 wo
 ## Tasks
 
 - [x] **T1** (S1) | Route: inline | Status: done | Files: `SkwdTransitions.qml`, `SkwdTransitionsSettings.qml` | Commit: `0539b2e`
-- [x] **T2** (S2) | Route: inline | Status: done | Files: `SkwdTransitions.qml`, `WallpaperDownloaderModal.qml`, `SkwdTransitionsSettings.qml` | Commit: pending-phase2
-- [ ] **T3** (S3) | Route: inline | Status: in_progress | Files: `scripts/wallpaper_downloader.py`, `scripts/test_wallpaper_downloader.py`, `SkwdTransitions.qml`, `SkwdTransitionsSettings.qml`, `WallpaperDownloaderModal.qml` | Commit: pending
-- [ ] **T4** (S4) | Route: inline | Status: pending | Files: `scripts/wallpaper_downloader.py`, `scripts/test_wallpaper_downloader.py`, `SkwdTransitions.qml`, `WallpaperDownloaderModal.qml`, `SkwdTransitionsSettings.qml` | Commit: pending
+- [x] **T2** (S2) | Route: inline | Status: done | Files: `SkwdTransitions.qml`, `WallpaperDownloaderModal.qml`, `SkwdTransitionsSettings.qml` | Commit: `90e6069`
+- [x] **T3** (S3) | Route: inline | Status: done | Files: `scripts/wallpaper_downloader.py`, `scripts/test_wallpaper_downloader.py`, `SkwdTransitions.qml`, `SkwdTransitionsSettings.qml`, `WallpaperDownloaderModal.qml` | Commit: pending-phase3
+- [ ] **T4** (S4) | Route: inline | Status: in_progress | Files: `scripts/wallpaper_downloader.py`, `scripts/test_wallpaper_downloader.py`, `SkwdTransitions.qml`, `WallpaperDownloaderModal.qml`, `SkwdTransitionsSettings.qml` | Commit: pending
 - [ ] **T5** (S5) | Route: inline | Status: pending | Files: `SkwdTransitions.qml`, `SkwdTransitionsSettings.qml`, `scripts/wallpaper_downloader.py`, `scripts/test_wallpaper_downloader.py`, `README.md` | Commit: pending
 - [ ] **T6** (S1-S5) | Route: inline | Status: pending | Final verification suite + safe reload + live read-only i915/PSS check | Commit: pending
 
