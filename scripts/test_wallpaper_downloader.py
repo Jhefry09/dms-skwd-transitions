@@ -4924,6 +4924,7 @@ class CodeRabbitAuditFixesTests(unittest.TestCase):
             )
             self.assertTrue(Path(res_a["session_path"]).is_file())
             self.assertTrue(Path(res_b["session_path"]).is_file())
+            self.assertTrue(res_a["session_identity"])
 
             cleaned = wd.cleanup_video_bridge_aliases(
                 [res_b["session_path"]],
@@ -4932,6 +4933,39 @@ class CodeRabbitAuditFixesTests(unittest.TestCase):
             self.assertIn(res_a["session_path"], cleaned["removed"])
             self.assertFalse(Path(res_a["session_path"]).exists())
             self.assertTrue(Path(res_b["session_path"]).is_file())
+
+    def test_video_bridge_cleanup_preserves_replaced_and_active_aliases(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "data"
+            wallpapers = root / "wallpapers"
+            wallpapers.mkdir()
+            video = wallpapers / "clip.mp4"
+            video.write_bytes(b"video")
+
+            def fake_run(argv: list[str], **kwargs):
+                Path(argv[-1]).write_bytes(b"\xff\xd8\xff\xe0fakejpeg")
+                return _FakeCompletedProcess(0)
+
+            res = wd.prepare_video_bridge(
+                str(video), data_dir=data_dir,
+                which=lambda n: "/usr/bin/ffmpeg" if n == "ffmpeg" else None,
+                run_cmd=fake_run,
+            )
+            alias = Path(res["session_path"])
+            alias.unlink()
+            alias.write_text("user replacement", encoding="utf-8")
+
+            cleaned = wd.cleanup_video_bridge_aliases(
+                ["/some/other/active/wallpaper.jpg"],
+                data_dir=data_dir,
+            )
+            self.assertEqual(cleaned["removed"], [])
+            self.assertEqual(alias.read_text(encoding="utf-8"), "user replacement")
+
+            empty = wd.cleanup_video_bridge_aliases([], data_dir=data_dir)
+            self.assertEqual(empty["removed"], [])
+            self.assertTrue(alias.is_file())
 
     def test_video_bridge_resolve_reports_legacy_alias_path(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
