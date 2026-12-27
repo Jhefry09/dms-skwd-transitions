@@ -3141,6 +3141,47 @@ def video_bridges_dir(data_dir: Path | None = None) -> Path:
     return plugin_data_dir(data_dir) / "video-bridges"
 
 
+VIDEO_BRIDGE_SESSION_DIR = ".dms-skwd-video-bridges"
+
+
+def _video_bridge_session_path(
+    video_path: str,
+    bridge_path: str,
+    *,
+    data_dir: Path | None = None,
+) -> str:
+    """Expose a bridge through the source video's folder for DMS.
+
+    DMS derives the cycling folder from the active wallpaper path. A bridge
+    living only in plugin data makes that folder become ``video-bridges``.
+    A hidden symlink directory in the source folder keeps the path DMS sees
+    inside the real wallpaper folder without copying the poster there.
+    Existing user paths are never replaced; read-only or managed directories
+    fall back to the master bridge path.
+    """
+    master = str(bridge_path or "")
+    try:
+        source_dir = Path(video_path).expanduser().resolve().parent
+        bridges_dir = video_bridges_dir(data_dir).resolve()
+        if not master:
+            return master
+        if source_dir == bridges_dir or bridges_dir in source_dir.parents:
+            return master
+        if "/steamapps/workshop/content/" in str(source_dir):
+            return master
+        alias_dir = source_dir / VIDEO_BRIDGE_SESSION_DIR
+        if alias_dir.is_symlink():
+            if alias_dir.resolve() != bridges_dir:
+                return master
+        elif alias_dir.exists():
+            return master
+        else:
+            alias_dir.symlink_to(bridges_dir, target_is_directory=True)
+        return str(alias_dir / Path(master).name)
+    except (OSError, RuntimeError):
+        return master
+
+
 def video_bridge_index_path(data_dir: Path | None = None) -> Path:
     return plugin_data_dir(data_dir) / "video-bridge-index.json"
 
@@ -3226,11 +3267,21 @@ def prepare_video_bridge(
         and cached.get("size") == st.st_size
         and Path(str(cached.get("bridge_path") or "")).is_file()
     ):
+        session_path = _video_bridge_session_path(
+            real_path,
+            str(cached.get("bridge_path") or ""),
+            data_dir=data_dir,
+        )
+        if cached.get("session_path") != session_path:
+            updated = dict(cached)
+            updated["session_path"] = session_path
+            save_video_bridge_entry(video_id, updated, data_dir=data_dir)
         return {
             "type": "video_bridge",
             "video_id": video_id,
             "video_path": real_path,
             "bridge_path": str(cached["bridge_path"]),
+            "session_path": session_path,
             "cached": True,
         }
 
@@ -3282,11 +3333,13 @@ def prepare_video_bridge(
         except OSError:
             pass
 
+    session_path = _video_bridge_session_path(real_path, str(bridge_path), data_dir=data_dir)
     save_video_bridge_entry(
         video_id,
         {
             "video_path": real_path,
             "bridge_path": str(bridge_path),
+            "session_path": session_path,
             "mtime_ns": st.st_mtime_ns,
             "size": st.st_size,
         },
@@ -3297,6 +3350,7 @@ def prepare_video_bridge(
         "video_id": video_id,
         "video_path": real_path,
         "bridge_path": str(bridge_path),
+        "session_path": session_path,
         "cached": False,
     }
 
@@ -3331,10 +3385,12 @@ def handle_video_bridge_resolve(
     video_file = Path(video_path_raw).expanduser()
     if not video_file.is_file():
         raise DownloaderError(f"Original video file not found: {video_file}")
+    bridge_path = str(entry.get("bridge_path") or "").strip() if isinstance(entry, dict) else ""
     return {
         "type": "video_bridge_resolved",
         "video_id": video_id,
         "video_path": str(video_file.resolve()),
+        "session_path": _video_bridge_session_path(video_path_raw, bridge_path, data_dir=data_dir) if bridge_path else "",
     }
 
 

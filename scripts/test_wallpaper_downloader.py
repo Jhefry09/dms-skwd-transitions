@@ -4820,6 +4820,76 @@ class CodeRabbitAuditFixesTests(unittest.TestCase):
             self.assertEqual(res2["bridge_path"], res1["bridge_path"])
             self.assertEqual(len(ffmpeg_calls), 1)
 
+    def test_video_bridge_session_path_uses_source_folder(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "data"
+            wallpapers = root / "wallpapers"
+            wallpapers.mkdir()
+            video = wallpapers / "clip.mp4"
+            video.write_bytes(b"video")
+
+            def fake_run(argv: list[str], **kwargs):
+                Path(argv[-1]).write_bytes(b"\xff\xd8\xff\xe0fakejpeg")
+                return _FakeCompletedProcess(0)
+
+            res = wd.prepare_video_bridge(
+                str(video),
+                data_dir=data_dir,
+                which=lambda n: "/usr/bin/ffmpeg" if n == "ffmpeg" else None,
+                run_cmd=fake_run,
+            )
+            session_path = Path(res["session_path"])
+            self.assertEqual(session_path.parent, wallpapers / ".dms-skwd-video-bridges")
+            self.assertTrue(session_path.is_file())
+            self.assertEqual(session_path.resolve(), Path(res["bridge_path"]).resolve())
+
+            cached = wd.prepare_video_bridge(
+                str(video),
+                data_dir=data_dir,
+                which=lambda n: "/usr/bin/ffmpeg" if n == "ffmpeg" else None,
+                run_cmd=fake_run,
+            )
+            self.assertTrue(cached["cached"])
+            self.assertEqual(cached["session_path"], res["session_path"])
+
+            resolved = wd.handle_video_bridge_resolve(
+                {"video_id": res["video_id"]},
+                data_dir=data_dir,
+            )
+            self.assertEqual(resolved["session_path"], res["session_path"])
+
+            listing = wd.handle_list_static_wallpapers(
+                {"folder": str(wallpapers), "recursive": True}
+            )
+            self.assertEqual(listing["count"], 0)
+
+    def test_video_bridge_session_path_never_replaces_user_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "data"
+            wallpapers = root / "wallpapers"
+            wallpapers.mkdir()
+            video = wallpapers / "clip.mp4"
+            video.write_bytes(b"video")
+            user_path = wallpapers / ".dms-skwd-video-bridges"
+            user_path.mkdir()
+            (user_path / "keep.txt").write_text("user data", encoding="utf-8")
+
+            def fake_run(argv: list[str], **kwargs):
+                Path(argv[-1]).write_bytes(b"\xff\xd8\xff\xe0fakejpeg")
+                return _FakeCompletedProcess(0)
+
+            res = wd.prepare_video_bridge(
+                str(video),
+                data_dir=data_dir,
+                which=lambda n: "/usr/bin/ffmpeg" if n == "ffmpeg" else None,
+                run_cmd=fake_run,
+            )
+            self.assertEqual(res["session_path"], res["bridge_path"])
+            self.assertTrue((user_path / "keep.txt").is_file())
+            self.assertFalse(user_path.is_symlink())
+
     def test_we_control_apply_video_mixed_with_we_scene(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
