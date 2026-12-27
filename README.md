@@ -160,6 +160,8 @@ Driven reactively by `BatteryService` and `PowerProfileWatcher` (zero polling). 
 
 Configured directly from **DMS Settings → Plugins → Skwd Transitions** ([`SkwdTransitionsSettings.qml`](SkwdTransitionsSettings.qml)):
 
+- **Sectioned settings:** General, Effects, Drawing & AI, Downloads & Video, Wallpaper Engine, and Power pages keep everyday controls separate from advanced tuning. The rail collapses to icons at narrow widths. Use **Ctrl+F** or **/** to search all sections; **Enter** opens the first matching page and **Esc** clears the search.
+
 - **Multi-monitor aware:** Manages independent transition windows across every screen via `Quickshell.screens`.
 - **Material 3 theme integration:** Studio 3D, `cosmic-vortex`, and standard tints can adapt dynamically to your active DMS palette (`theme`), keep original studio colors (`original`), or use custom pickers (`custom`).
 - **Performance & layering:**
@@ -194,7 +196,8 @@ Preprocessed stroke and timing maps are cached deterministically by file hash in
 dms-skwd-transitions/
 ├── plugin.json                    # DMS plugin manifest (id: dmsSkwdTransitions)
 ├── SkwdTransitions.qml            # Main daemon, shader coordinator & hybrid WE orchestrator
-├── SkwdTransitionsSettings.qml    # Material 3 settings UI & optional AI / WE controls
+├── SkwdTransitionsSettings.qml    # Settings shell, shared state & section navigation
+├── components/settings/          # Category rail, search, reusable sections & six settings pages
 ├── DankDashWallpaperHook.qml      # Runtime DankDash / Dank Island buttons, Ctrl+D / Ctrl+S hook & video picker sync
 ├── WallpaperDownloaderModal.qml   # Movable floating browser for 6 sources + Steam Workshop
 ├── WallpaperVideoPreview.qml      # Lazy QtMultimedia muted preview with thumbnail fallback
