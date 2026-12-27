@@ -4840,9 +4840,10 @@ class CodeRabbitAuditFixesTests(unittest.TestCase):
                 run_cmd=fake_run,
             )
             session_path = Path(res["session_path"])
-            self.assertEqual(session_path.parent, wallpapers / ".dms-skwd-video-bridges")
+            self.assertEqual(session_path.parent, wallpapers)
+            self.assertTrue(session_path.name.startswith(video.name + " [vid-"))
             self.assertTrue(session_path.is_file())
-            self.assertEqual(session_path.resolve(), Path(res["bridge_path"]).resolve())
+            self.assertEqual(session_path.read_bytes(), Path(res["bridge_path"]).read_bytes())
             self.assertEqual(res["master_bridge_dir"], str(data_dir / "video-bridges"))
             self.assertTrue(res["session_path_is_alias"])
 
@@ -4896,6 +4897,71 @@ class CodeRabbitAuditFixesTests(unittest.TestCase):
             self.assertFalse(resolved["poster_available"])
             self.assertEqual(resolved["session_path"], "")
 
+    def test_video_bridge_cleanup_removes_only_inactive_aliases(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "data"
+            wallpapers = root / "wallpapers"
+            wallpapers.mkdir()
+            video_a = wallpapers / "a.mp4"
+            video_b = wallpapers / "b.mp4"
+            video_a.write_bytes(b"a")
+            video_b.write_bytes(b"b")
+
+            def fake_run(argv: list[str], **kwargs):
+                Path(argv[-1]).write_bytes(b"\xff\xd8\xff\xe0fakejpeg")
+                return _FakeCompletedProcess(0)
+
+            res_a = wd.prepare_video_bridge(
+                str(video_a), data_dir=data_dir,
+                which=lambda n: "/usr/bin/ffmpeg" if n == "ffmpeg" else None,
+                run_cmd=fake_run,
+            )
+            res_b = wd.prepare_video_bridge(
+                str(video_b), data_dir=data_dir,
+                which=lambda n: "/usr/bin/ffmpeg" if n == "ffmpeg" else None,
+                run_cmd=fake_run,
+            )
+            self.assertTrue(Path(res_a["session_path"]).is_file())
+            self.assertTrue(Path(res_b["session_path"]).is_file())
+
+            cleaned = wd.cleanup_video_bridge_aliases(
+                [res_b["session_path"]],
+                data_dir=data_dir,
+            )
+            self.assertIn(res_a["session_path"], cleaned["removed"])
+            self.assertFalse(Path(res_a["session_path"]).exists())
+            self.assertTrue(Path(res_b["session_path"]).is_file())
+
+    def test_video_bridge_resolve_reports_legacy_alias_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "data"
+            wallpapers = root / "wallpapers"
+            wallpapers.mkdir()
+            video = wallpapers / "clip.mp4"
+            video.write_bytes(b"video")
+
+            def fake_run(argv: list[str], **kwargs):
+                Path(argv[-1]).write_bytes(b"\xff\xd8\xff\xe0fakejpeg")
+                return _FakeCompletedProcess(0)
+
+            res = wd.prepare_video_bridge(
+                str(video),
+                data_dir=data_dir,
+                which=lambda n: "/usr/bin/ffmpeg" if n == "ffmpeg" else None,
+                run_cmd=fake_run,
+            )
+            legacy_dir = wallpapers / wd.VIDEO_BRIDGE_SESSION_DIR
+            legacy_dir.symlink_to(data_dir / "video-bridges", target_is_directory=True)
+            legacy_path = legacy_dir / Path(res["bridge_path"]).name
+
+            resolved = wd.handle_video_bridge_resolve(
+                {"video_id": res["video_id"]},
+                data_dir=data_dir,
+            )
+            self.assertEqual(resolved["legacy_session_path"], str(legacy_path))
+
     def test_video_bridge_session_path_never_replaces_user_path(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -4904,9 +4970,9 @@ class CodeRabbitAuditFixesTests(unittest.TestCase):
             wallpapers.mkdir()
             video = wallpapers / "clip.mp4"
             video.write_bytes(b"video")
-            user_path = wallpapers / ".dms-skwd-video-bridges"
-            user_path.mkdir()
-            (user_path / "keep.txt").write_text("user data", encoding="utf-8")
+            video_id = wd.hashlib.sha256(str(video.resolve()).encode("utf-8")).hexdigest()[:12]
+            user_path = wallpapers / f"{video.name} [vid-{video_id}].jpg"
+            user_path.write_text("user data", encoding="utf-8")
 
             def fake_run(argv: list[str], **kwargs):
                 Path(argv[-1]).write_bytes(b"\xff\xd8\xff\xe0fakejpeg")
@@ -4920,8 +4986,7 @@ class CodeRabbitAuditFixesTests(unittest.TestCase):
             )
             self.assertEqual(res["session_path"], res["bridge_path"])
             self.assertFalse(res["session_path_is_alias"])
-            self.assertTrue((user_path / "keep.txt").is_file())
-            self.assertFalse(user_path.is_symlink())
+            self.assertEqual(user_path.read_text(encoding="utf-8"), "user data")
 
     def test_we_control_apply_video_mixed_with_we_scene(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

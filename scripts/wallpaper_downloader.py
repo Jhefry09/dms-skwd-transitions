@@ -3150,18 +3150,18 @@ def _video_bridge_session_path(
     *,
     data_dir: Path | None = None,
 ) -> str:
-    """Expose a bridge through the source video's folder for DMS.
+    """Expose a bridge as a real file in the source video's folder for DMS.
 
-    DMS derives the cycling folder from the active wallpaper path. A bridge
-    living only in plugin data makes that folder become ``video-bridges``.
-    A hidden symlink directory in the source folder keeps the path DMS sees
-    inside the real wallpaper folder without copying the poster there.
-    Existing user paths are never replaced; read-only or managed directories
-    fall back to the master bridge path.
+    DMS derives the cycling folder and the current position from the active
+    wallpaper path. A bridge living only in plugin data makes DMS lose the
+    current index and restart at the first wallpaper. A hardlink (or a copy
+    across filesystems) beside the source video keeps both the folder and the
+    cycling position intact. Existing user files are never replaced.
     """
     master = str(bridge_path or "")
     try:
-        source_dir = Path(video_path).expanduser().resolve().parent
+        source = Path(video_path).expanduser().resolve()
+        source_dir = source.parent
         bridges_dir = video_bridges_dir(data_dir).resolve()
         if not master:
             return master
@@ -3169,17 +3169,82 @@ def _video_bridge_session_path(
             return master
         if "/steamapps/workshop/content/" in str(source_dir):
             return master
-        alias_dir = source_dir / VIDEO_BRIDGE_SESSION_DIR
-        if alias_dir.is_symlink():
-            if alias_dir.resolve() != bridges_dir:
-                return master
-        elif alias_dir.exists():
+        video_id = _extract_video_bridge_id_from_stem(Path(master).stem)
+        if not video_id:
             return master
-        else:
-            alias_dir.symlink_to(bridges_dir, target_is_directory=True)
-        return str(alias_dir / Path(master).name)
+        alias_name = f"{source.name} [vid-{video_id}].jpg"
+        if len(alias_name.encode("utf-8")) > 240:
+            return master
+        alias_path = source_dir / alias_name
+        if alias_path.exists() and not _is_registered_session_path(alias_path, data_dir):
+            return master
+        tmp_fd, tmp_name = tempfile.mkstemp(prefix=".dms-skwd-alias-", dir=str(source_dir))
+        os.close(tmp_fd)
+        tmp_path = Path(tmp_name)
+        try:
+            try:
+                os.link(master, tmp_path)
+            except OSError:
+                shutil.copy2(master, tmp_path)
+            os.replace(tmp_path, alias_path)
+        finally:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return str(alias_path)
     except (OSError, RuntimeError):
         return master
+
+
+def _is_registered_session_path(path: Path, data_dir: Path | None = None) -> bool:
+    target = str(path)
+    for entry in load_video_bridge_index(data_dir).values():
+        if str(entry.get("session_path") or "") == target:
+            return True
+    return False
+
+
+def cleanup_video_bridge_aliases(
+    active_paths: list[str] | None = None,
+    *,
+    data_dir: Path | None = None,
+) -> dict[str, Any]:
+    active = {str(Path(p).expanduser()) for p in (active_paths or []) if str(p or "").strip()}
+    bridges_dir = video_bridges_dir(data_dir).resolve()
+    removed: list[str] = []
+    for video_id, entry in load_video_bridge_index(data_dir).items():
+        session_path = str(entry.get("session_path") or "").strip()
+        if not session_path or session_path in active:
+            continue
+        alias = Path(session_path)
+        if not alias.is_file():
+            continue
+        if alias.parent == bridges_dir:
+            continue
+        if _extract_video_bridge_id_from_stem(alias.stem) != video_id:
+            continue
+        try:
+            alias.unlink()
+            removed.append(session_path)
+        except OSError:
+            pass
+
+    for entry in load_video_bridge_index(data_dir).values():
+        video_path = str(entry.get("video_path") or "").strip()
+        if not video_path:
+            continue
+        legacy_dir = Path(video_path).expanduser().resolve().parent / VIDEO_BRIDGE_SESSION_DIR
+        try:
+            if not legacy_dir.is_symlink() or legacy_dir.resolve() != bridges_dir:
+                continue
+            if any(path == str(legacy_dir) or path.startswith(str(legacy_dir) + "/") for path in active):
+                continue
+            legacy_dir.unlink()
+        except OSError:
+            pass
+
+    return {"type": "video_bridge_cleanup", "removed": removed}
 
 
 def video_bridge_index_path(data_dir: Path | None = None) -> Path:
@@ -3392,6 +3457,16 @@ def handle_video_bridge_resolve(
     bridge_path = str(entry.get("bridge_path") or "").strip() if isinstance(entry, dict) else ""
     poster_available = bool(bridge_path and Path(bridge_path).is_file())
     session_path = _video_bridge_session_path(video_path_raw, bridge_path, data_dir=data_dir) if poster_available else ""
+    legacy_session_path = ""
+    if bridge_path:
+        try:
+            legacy_dir = Path(video_path_raw).expanduser().resolve().parent / VIDEO_BRIDGE_SESSION_DIR
+            if legacy_dir.is_symlink() and legacy_dir.resolve() == video_bridges_dir(data_dir).resolve():
+                candidate = legacy_dir / Path(bridge_path).name
+                if candidate.is_file():
+                    legacy_session_path = str(candidate)
+        except OSError:
+            pass
     return {
         "type": "video_bridge_resolved",
         "video_id": video_id,
@@ -3401,7 +3476,22 @@ def handle_video_bridge_resolve(
         "poster_available": poster_available,
         "session_path": session_path,
         "session_path_is_alias": bool(session_path and session_path != bridge_path),
+        "legacy_session_path": legacy_session_path,
     }
+
+
+def handle_video_bridge_cleanup(
+    request: dict[str, Any],
+    *,
+    data_dir: Path | None = None,
+) -> dict[str, Any]:
+    active_paths = request.get("active_paths")
+    if not isinstance(active_paths, list):
+        active_paths = []
+    return cleanup_video_bridge_aliases(
+        [str(path) for path in active_paths if isinstance(path, str)],
+        data_dir=data_dir,
+    )
 
 
 def handle_list_static_wallpapers(
@@ -7892,6 +7982,8 @@ def dispatch(
         return handle_video_bridge_prepare(request)
     if action == "video_bridge_resolve":
         return handle_video_bridge_resolve(request)
+    if action == "video_bridge_cleanup":
+        return handle_video_bridge_cleanup(request)
     if action == "list_static_wallpapers":
         return handle_list_static_wallpapers(request)
     if action == "we_control":

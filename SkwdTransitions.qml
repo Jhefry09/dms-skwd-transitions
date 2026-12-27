@@ -500,8 +500,10 @@ PluginComponent {
     property var _videoBridgeSourceById: ({})
     property var _videoResolveQueue: []
     property var _videoResolveCurrent: null
+    property bool _videoBridgeCleanupPending: false
     property var _videoBridgeSessionChecked: ({})
     property var _videoBridgeSessionPaths: ({})
+    property var _videoBridgeLegacyDirs: ({})
     property string _videoBridgeMasterDir: ""
     readonly property bool weOverviewBlurActive: CompositorService.isNiri
         && root.enabled
@@ -592,6 +594,7 @@ PluginComponent {
         _weSceneOptNonceInitialized = true;
         _lastAppliedPowerProfileKey = activePowerProfileKey;
         _powerProfileInitialized = true;
+        Qt.callLater(root.queueVideoBridgeCleanup);
     }
 
     onActivePowerProfileKeyChanged: {
@@ -797,6 +800,17 @@ PluginComponent {
         root._videoBridgeSessionPaths = next;
     }
 
+    function rememberVideoBridgeLegacyPath(videoId, legacyPath) {
+        const cleanId = String(videoId || "").toLowerCase();
+        const cleanPath = stripFileScheme(legacyPath);
+        const slash = cleanPath.lastIndexOf("/");
+        if (!cleanId || slash <= 0)
+            return;
+        const next = Object.assign({}, root._videoBridgeLegacyDirs);
+        next[cleanId] = cleanPath.substring(0, slash);
+        root._videoBridgeLegacyDirs = next;
+    }
+
     function isInternalBridgeFolder(folder) {
         const clean = stripFileScheme(folder).replace(/\/+$/, "");
         if (!clean)
@@ -808,6 +822,10 @@ PluginComponent {
             const session = stripFileScheme(root._videoBridgeSessionPaths[id]);
             const slash = session.lastIndexOf("/");
             if (slash > 0 && clean === session.substring(0, slash))
+                return true;
+        }
+        for (const id in root._videoBridgeLegacyDirs) {
+            if (clean === root._videoBridgeLegacyDirs[id])
                 return true;
         }
         return false;
@@ -1571,6 +1589,37 @@ PluginComponent {
         videoResolveProc.running = true;
     }
 
+    function currentWallpaperPaths() {
+        const active = [];
+        if (typeof SessionData === "undefined")
+            return active;
+        if (SessionData.perMonitorWallpaper) {
+            const screens = Quickshell.screens || [];
+            for (let i = 0; i < screens.length; i++) {
+                const scr = screens[i];
+                if (scr && scr.name)
+                    active.push(stripFileScheme(SessionData.getMonitorWallpaper(scr.name) || ""));
+            }
+        } else {
+            active.push(stripFileScheme(SessionData.wallpaperPath || ""));
+        }
+        return active.filter(path => path !== "");
+    }
+
+    function queueVideoBridgeCleanup() {
+        root._videoBridgeCleanupPending = true;
+        videoBridgeCleanupTimer.restart();
+    }
+
+    function drainVideoBridgeCleanup() {
+        if (videoBridgeCleanupProc.running || !root._videoBridgeCleanupPending)
+            return;
+        if (root._videoBridgeCurrent || root._pendingApplyPath !== "")
+            return;
+        root._videoBridgeCleanupPending = false;
+        videoBridgeCleanupProc.running = true;
+    }
+
     function syncVideoForScreen(screenName, wallpaperPath) {
         if (!screenName)
             return;
@@ -1636,6 +1685,31 @@ PluginComponent {
         if (hasAny) {
             root.stopAllWe();
         }
+    }
+
+    Process {
+        id: videoBridgeCleanupProc
+        command: ["python3", root.downloaderScriptPath]
+        stdinEnabled: true
+
+        onStarted: {
+            const active = root.currentWallpaperPaths();
+            write(JSON.stringify({
+                action: "video_bridge_cleanup",
+                active_paths: active
+            }) + "\n");
+        }
+
+        onExited: {
+            Qt.callLater(() => root.drainVideoBridgeCleanup());
+        }
+    }
+
+    Timer {
+        id: videoBridgeCleanupTimer
+        interval: 1000
+        repeat: false
+        onTriggered: root.drainVideoBridgeCleanup()
     }
 
     Process {
@@ -1792,20 +1866,24 @@ PluginComponent {
                         const posterAvailable = res.poster_available === true;
                         const sessionPath = posterAvailable ? String(res.session_path || "") : "";
                         const masterPath = String(res.bridge_path || "");
+                        const legacyPath = String(res.legacy_session_path || "");
                         if (sessionPath && res.session_path_is_alias === true)
                             root.rememberVideoBridgeSessionPath(req.videoId, sessionPath);
+                        if (legacyPath)
+                            root.rememberVideoBridgeLegacyPath(req.videoId, legacyPath);
                         if (req.applyAfterResolve === false) {
                             if (req.screenName && root.enabled) {
                                 const currentWp = root.resolveScreenWallpaper(req.screenName);
                                 const currentPath = root.stripFileScheme(currentWp);
                                 const legacyMaster = masterPath !== "" && currentPath === masterPath;
+                                const legacyAlias = legacyPath !== "" && currentPath === legacyPath;
                                 const knownSession = root.isSessionBridgePath(currentWp);
                                 if (knownSession)
                                     root.setCyclingFolderForVideoSource(vp, req.screenName);
                                 if (sessionPath !== ""
                                     && root.extractVideoBridgeId(currentWp) === req.videoId
                                     && currentPath !== sessionPath
-                                    && (legacyMaster || knownSession)) {
+                                    && (legacyMaster || legacyAlias || knownSession)) {
                                     root.enqueueDeferredApply({
                                         path: sessionPath,
                                         screenName: req.screenName,
@@ -4088,12 +4166,14 @@ PluginComponent {
         ignoreUnknownSignals: true
         function onWallpaperPathChanged() {
             root.cancelPendingApply();
+            Qt.callLater(root.queueVideoBridgeCleanup);
         }
         function onPerMonitorWallpaperChanged() {
             root.cancelPendingApply();
         }
         function onMonitorWallpapersChanged() {
             root.cancelPendingApply();
+            Qt.callLater(root.queueVideoBridgeCleanup);
         }
     }
 
@@ -4386,6 +4466,7 @@ PluginComponent {
         } finally {
             root._committingApply = false;
         }
+        Qt.callLater(() => root.queueVideoBridgeCleanup());
         if (root._activeDeferredApply && (!root._activeDeferredApply.screenName || root._activeDeferredApply.screenName === screenName)) {
             const doneEntry = root._activeDeferredApply;
             root._activeDeferredApply = null;
