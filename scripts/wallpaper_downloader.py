@@ -3390,6 +3390,7 @@ def handle_video_bridge_resolve(
         "type": "video_bridge_resolved",
         "video_id": video_id,
         "video_path": str(video_file.resolve()),
+        "bridge_path": bridge_path,
         "session_path": _video_bridge_session_path(video_path_raw, bridge_path, data_dir=data_dir) if bridge_path else "",
     }
 

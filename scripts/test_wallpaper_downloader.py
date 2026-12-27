@@ -4857,6 +4857,7 @@ class CodeRabbitAuditFixesTests(unittest.TestCase):
                 {"video_id": res["video_id"]},
                 data_dir=data_dir,
             )
+            self.assertEqual(resolved["bridge_path"], res["bridge_path"])
             self.assertEqual(resolved["session_path"], res["session_path"])
 
             listing = wd.handle_list_static_wallpapers(

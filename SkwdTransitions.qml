@@ -501,6 +501,7 @@ PluginComponent {
     property var _videoResolveQueue: []
     property var _videoResolveCurrent: null
     property var _videoBridgeSessionChecked: ({})
+    property var _videoBridgeSessionPaths: ({})
     readonly property bool weOverviewBlurActive: CompositorService.isNiri
         && root.enabled
         && root.wePaperLayer === "background"
@@ -755,25 +756,56 @@ PluginComponent {
 
     function setCyclingFolderForVideoSource(videoPath, screenName) {
         if (typeof SessionData === "undefined")
-            return;
+            return false;
         const clean = stripFileScheme(videoPath);
         if (!clean || !isVideoPath(clean))
-            return;
+            return false;
         const slash = clean.lastIndexOf("/");
         if (slash <= 0)
-            return;
+            return false;
         const folder = clean.substring(0, slash);
-        if (screenName && SessionData.perMonitorWallpaper && typeof SessionData.setMonitorCyclingFolderPath === "function") {
+        const perMonitor = screenName && SessionData.perMonitorWallpaper && typeof SessionData.getMonitorCyclingSettings === "function";
+        const current = perMonitor
+            ? String(SessionData.getMonitorCyclingSettings(screenName).folderPath || "")
+            : String(SessionData.wallpaperCyclingFolderPath || "");
+        const internal = current.indexOf("/video-bridges") >= 0
+            || current.indexOf("/.dms-skwd-video-bridges") >= 0;
+        if (current === folder)
+            return true;
+        if (current !== "" && !internal)
+            return false;
+        if (perMonitor && typeof SessionData.setMonitorCyclingFolderPath === "function") {
             SessionData.setMonitorCyclingFolderPath(screenName, folder);
-        } else {
+            return true;
+        }
+        if (!perMonitor) {
             SessionData.wallpaperCyclingFolderPath = folder;
             if (typeof SessionData.saveSettings === "function")
                 SessionData.saveSettings();
+            return true;
         }
+        return false;
+    }
+
+    function rememberVideoBridgeSessionPath(videoId, sessionPath) {
+        const cleanId = String(videoId || "").toLowerCase();
+        const cleanPath = stripFileScheme(sessionPath);
+        if (!cleanId || !cleanPath)
+            return;
+        const next = Object.assign({}, root._videoBridgeSessionPaths);
+        next[cleanId] = cleanPath;
+        root._videoBridgeSessionPaths = next;
     }
 
     function isSessionBridgePath(path) {
-        return stripFileScheme(path).indexOf("/.dms-skwd-video-bridges/") >= 0;
+        const clean = stripFileScheme(path);
+        if (!clean)
+            return false;
+        for (const id in root._videoBridgeSessionPaths) {
+            if (root._videoBridgeSessionPaths[id] === clean)
+                return true;
+        }
+        return false;
     }
 
     function resolveCyclingFolderForScreen(screenName, fallbackPath) {
@@ -1617,6 +1649,7 @@ PluginComponent {
                             const srcMap = Object.assign({}, root._videoBridgeSourceById);
                             srcMap[String(res.video_id).toLowerCase()] = String(res.video_path);
                             root._videoBridgeSourceById = srcMap;
+                            root.rememberVideoBridgeSessionPath(res.video_id, res.session_path || "");
                         }
                         if (!root.isVideoBridgeRequestCurrent(req)) {
                             return;
@@ -1736,13 +1769,20 @@ PluginComponent {
                         srcMap[req.videoId] = vp;
                         root._videoBridgeSourceById = srcMap;
                         const sessionPath = String(res.session_path || "");
+                        const masterPath = String(res.bridge_path || "");
+                        if (sessionPath)
+                            root.rememberVideoBridgeSessionPath(req.videoId, sessionPath);
                         if (req.applyAfterResolve === false) {
                             if (req.screenName) {
-                                root.setCyclingFolderForVideoSource(vp, req.screenName);
                                 const currentWp = root.resolveScreenWallpaper(req.screenName);
+                                const currentPath = root.stripFileScheme(currentWp);
+                                const legacyMaster = masterPath !== "" && currentPath === masterPath;
+                                const knownSession = root.isSessionBridgePath(currentWp);
                                 if (sessionPath !== ""
                                     && root.extractVideoBridgeId(currentWp) === req.videoId
-                                    && root.stripFileScheme(currentWp) !== sessionPath) {
+                                    && currentPath !== sessionPath
+                                    && (legacyMaster || knownSession)) {
+                                    root.setCyclingFolderForVideoSource(vp, req.screenName);
                                     root.enqueueDeferredApply({
                                         path: sessionPath,
                                         screenName: req.screenName,
@@ -4297,19 +4337,20 @@ PluginComponent {
         try {
             const bridgeId = root.extractVideoBridgeId(path);
             const bridgeSource = bridgeId ? (root._videoBridgeSourceById[bridgeId] || "") : "";
-            if (bridgeSource) {
-                root.setCyclingFolderForVideoSource(bridgeSource, screenName);
-            } else if (bridgeId) {
+            const bridgeFolderHandled = bridgeSource
+                ? root.setCyclingFolderForVideoSource(bridgeSource, screenName)
+                : false;
+            if (bridgeId && !bridgeSource) {
                 root.resolveVideoBridgePathOnly(bridgeId, screenName);
             }
             if (screenName !== "" && SessionData.perMonitorWallpaper && typeof SessionData.setMonitorWallpaper === "function") {
                 SessionData.setMonitorWallpaper(screenName, path);
-                if (!preserveCycling && !bridgeSource && typeof SessionData.setMonitorCyclingFolderPath === "function") {
+                if (!preserveCycling && !bridgeFolderHandled && typeof SessionData.setMonitorCyclingFolderPath === "function") {
                     SessionData.setMonitorCyclingFolderPath(screenName, "");
                 }
             } else {
                 SessionData.setWallpaper(path);
-                if (!preserveCycling && !bridgeSource) {
+                if (!preserveCycling && !bridgeFolderHandled) {
                     SessionData.wallpaperCyclingFolderPath = "";
                     if (typeof SessionData.saveSettings === "function") {
                         SessionData.saveSettings();
