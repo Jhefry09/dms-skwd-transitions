@@ -3595,6 +3595,14 @@ def merge_scene_policies(
     return scene_policy, merged_idle
 
 
+def _merge_idle_seconds(scene_idle: int | None, video_idle: int) -> int:
+    if scene_idle is None:
+        return video_idle
+    if video_idle > 0:
+        return min(scene_idle, video_idle) if scene_idle > 0 else video_idle
+    return scene_idle
+
+
 def _default_vulkan_icd_dirs(
     base_env: dict[str, str] | None = None,
 ) -> tuple[Path, ...]:
@@ -4112,6 +4120,10 @@ def _find_skwd_paper_daemon_pids() -> list[int]:
     return pids
 
 
+class _SkwdPaperRestartError(RuntimeError):
+    """Raised when an existing skwd-paper daemon does not stop for an env update."""
+
+
 def _restart_skwd_paper_if_env_changed(
     paper_bin: str,
     sock: str,
@@ -4153,8 +4165,44 @@ def _restart_skwd_paper_if_env_changed(
                 if not _is_unix_socket(sock):
                     break
                 wait_fn(0.1)
+        if _is_unix_socket(sock):
+            raise _SkwdPaperRestartError(
+                "Could not stop existing skwd-paper daemon to apply updated GPU/env settings."
+            )
     _save_skwd_paper_env_fingerprint(fingerprint, data_dir=data_dir)
     return restarted
+
+
+def _restore_preserved_after_restart(
+    paper_bin: str,
+    preserved: list[dict[str, Any]],
+    *,
+    policy: dict[str, Any] | None = None,
+    run_cmd: Callable[..., Any] = subprocess.run,
+    child_env: dict[str, str] | None = None,
+) -> bool:
+    if not preserved:
+        return True
+    manifest: dict[str, Any] = {
+        "assignments": preserved,
+        "replace_all": True,
+    }
+    if policy:
+        manifest["policy"] = policy
+    cmd_kwargs: dict[str, Any] = {
+        "input": json.dumps(manifest, separators=(",", ":"), ensure_ascii=False),
+        "capture_output": True,
+        "text": True,
+        "timeout": 20,
+        "check": False,
+    }
+    if child_env is not None:
+        cmd_kwargs["env"] = child_env
+    try:
+        proc = run_cmd([paper_bin, "apply", "--manifest", "-"], **cmd_kwargs)
+        return proc.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
 
 
 def load_we_properties(data_dir: Path | None = None) -> dict[str, dict[str, Any]]:
@@ -7143,10 +7191,11 @@ def handle_we_control(
                     policy["idle_seconds"] = merged_idle
             elif resolved_assets_dir and any(str(a["source"].get("kind") or "").lower() == "we" for a in rebuilt):
                 policy["scene"] = {"assets_dir": resolved_assets_dir}
-            if video_idle_raw is not None and "idle_seconds" not in policy:
+            has_video = any(str(a["source"].get("kind") or "").lower() == "video" for a in rebuilt)
+            if video_idle_raw is not None and has_video:
                 try:
                     vidle = max(0, min(3600, int(video_idle_raw)))
-                    policy["idle_seconds"] = vidle
+                    policy["idle_seconds"] = _merge_idle_seconds(policy.get("idle_seconds"), vidle)
                 except (TypeError, ValueError):
                     pass
             if output_fps:
@@ -7162,9 +7211,17 @@ def handle_we_control(
 
             restarted = False
             if daemon_env_cfg is not None:
-                restarted = _restart_skwd_paper_if_env_changed(
-                    paper_bin, sock, env_fp, data_dir=data_dir, run_cmd=run_cmd, env=child_env
-                )
+                try:
+                    restarted = _restart_skwd_paper_if_env_changed(
+                        paper_bin, sock, env_fp, data_dir=data_dir, run_cmd=run_cmd, env=child_env
+                    )
+                except _SkwdPaperRestartError as exc:
+                    return {
+                        "type": "error",
+                        "code": "skwd_paper_restart_failed",
+                        "command": "reapply_active",
+                        "message": str(exc),
+                    }
 
             manifest: dict[str, Any] = {"assignments": rebuilt, "replace_all": True}
             if policy:
@@ -7252,10 +7309,13 @@ def handle_we_control(
         surface_namespace = _validate_surface_namespace(request.get("surface_namespace"))
         overview_live_blur = bool(request.get("overview_live_blur", False))
 
-        def _build_video_policy(extra_assignments: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+        def _build_video_policy(
+            extra_assignments: list[dict[str, Any]] | None = None,
+            include_target: bool = True,
+        ) -> dict[str, Any]:
             pol: dict[str, Any] = {}
             out_fps: dict[str, int] = {}
-            if video_max_fps > 0:
+            if include_target and video_max_fps > 0:
                 out_fps[output] = video_max_fps
             we_opts: list[dict[str, Any]] = []
             for ex in extra_assignments or []:
@@ -7270,17 +7330,19 @@ def handle_we_control(
                 elif ex_kind == "video" and video_max_fps > 0:
                     for ex_out in ex.get("outputs") or []:
                         out_fps[str(ex_out)] = video_max_fps
+            has_video = include_target or any(
+                str((ex.get("source") or {}).get("kind") or "").lower() == "video"
+                for ex in extra_assignments or []
+            )
             if we_opts:
                 scene_pol, merged_idle = merge_scene_policies(we_opts, assets_dir=resolved_assets_dir)
                 if scene_pol:
                     pol["scene"] = scene_pol
-                if merged_idle is not None and video_idle_sec > 0:
-                    pol["idle_seconds"] = min(merged_idle, video_idle_sec) if merged_idle > 0 else video_idle_sec
+                if has_video:
+                    pol["idle_seconds"] = _merge_idle_seconds(merged_idle, video_idle_sec)
                 elif merged_idle is not None:
                     pol["idle_seconds"] = merged_idle
-                else:
-                    pol["idle_seconds"] = video_idle_sec
-            else:
+            elif has_video:
                 pol["idle_seconds"] = video_idle_sec
             if out_fps:
                 pol["output_fps"] = out_fps
@@ -7342,9 +7404,19 @@ def handle_we_control(
                             "video_id": video_id,
                             "message": "Could not read active skwd-paper assignments before restarting daemon; aborting to preserve other monitors.",
                         }
-                daemon_restarted = _restart_skwd_paper_if_env_changed(
-                    paper_bin, sock, env_fp, data_dir=data_dir, run_cmd=run_cmd, env=child_env
-                )
+                try:
+                    daemon_restarted = _restart_skwd_paper_if_env_changed(
+                        paper_bin, sock, env_fp, data_dir=data_dir, run_cmd=run_cmd, env=child_env
+                    )
+                except _SkwdPaperRestartError as exc:
+                    return {
+                        "type": "error",
+                        "code": "skwd_paper_restart_failed",
+                        "command": "apply_video",
+                        "output": output,
+                        "video_id": video_id,
+                        "message": str(exc),
+                    }
             if daemon_restarted and preserved_before_restart:
                 proc = _invoke_video_apply(extra_assignments=preserved_before_restart, replace_all=True)
             else:
@@ -7372,8 +7444,17 @@ def handle_we_control(
                         pass
                     proc = _invoke_video_apply(replace_all=False)
             if proc.returncode != 0:
+                other_outputs_restored = False
+                if daemon_restarted and preserved_before_restart:
+                    other_outputs_restored = _restore_preserved_after_restart(
+                        paper_bin,
+                        preserved_before_restart,
+                        policy=_build_video_policy(preserved_before_restart, include_target=False),
+                        run_cmd=run_cmd,
+                        child_env=child_env,
+                    )
                 err_detail = (proc.stderr or proc.stdout or "").strip()[:300]
-                return {
+                err_resp: dict[str, Any] = {
                     "type": "error",
                     "code": "skwd_paper_apply_failed",
                     "command": "apply_video",
@@ -7381,6 +7462,11 @@ def handle_we_control(
                     "video_id": video_id,
                     "message": f"skwd-paper video failed ({proc.returncode}): {err_detail or 'unknown error'}",
                 }
+                if daemon_restarted:
+                    err_resp["daemon_restarted"] = True
+                    if preserved_before_restart:
+                        err_resp["other_outputs_restored"] = other_outputs_restored
+                return err_resp
         return {
             "type": "done",
             "applied": True,
@@ -7443,11 +7529,14 @@ def handle_we_control(
         )
         surface_namespace = _validate_surface_namespace(request.get("surface_namespace"))
 
-        def _build_policy(extra_assignments: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+        def _build_policy(
+            extra_assignments: list[dict[str, Any]] | None = None,
+            include_target: bool = True,
+        ) -> dict[str, Any]:
             pol: dict[str, Any] = {}
             we_opts: list[dict[str, Any]] = []
             out_fps: dict[str, int] = {}
-            if target_eff_opt is not None:
+            if include_target and target_eff_opt is not None:
                 we_opts.append(target_eff_opt)
                 out_fps[output] = int(target_eff_opt["fps"])
             for ex in extra_assignments or []:
@@ -7559,9 +7648,19 @@ def handle_we_control(
                             "workshop_id": workshop_id,
                             "message": "Could not read active skwd-paper assignments before restarting daemon; aborting to preserve other monitors.",
                         }
-                daemon_restarted = _restart_skwd_paper_if_env_changed(
-                    paper_bin, sock, env_fp, data_dir=data_dir, run_cmd=run_cmd, env=child_env
-                )
+                try:
+                    daemon_restarted = _restart_skwd_paper_if_env_changed(
+                        paper_bin, sock, env_fp, data_dir=data_dir, run_cmd=run_cmd, env=child_env
+                    )
+                except _SkwdPaperRestartError as exc:
+                    return {
+                        "type": "error",
+                        "code": "skwd_paper_restart_failed",
+                        "command": "apply",
+                        "output": output,
+                        "workshop_id": workshop_id,
+                        "message": str(exc),
+                    }
             if daemon_restarted and preserved_before_restart:
                 proc = _invoke_apply(extra_assignments=preserved_before_restart, replace_all=True)
             else:
@@ -7593,7 +7692,16 @@ def handle_we_control(
                     proc = _invoke_apply(replace_all=False)
 
             if proc.returncode != 0:
-                if _is_unix_socket(sock):
+                other_outputs_restored = False
+                if daemon_restarted and preserved_before_restart:
+                    other_outputs_restored = _restore_preserved_after_restart(
+                        paper_bin,
+                        preserved_before_restart,
+                        policy=_build_policy(preserved_before_restart, include_target=False),
+                        run_cmd=run_cmd,
+                        child_env=child_env,
+                    )
+                elif _is_unix_socket(sock):
                     try:
                         run_cmd(
                             [paper_bin, "stop", output],
@@ -7606,7 +7714,7 @@ def handle_we_control(
                     except (OSError, subprocess.SubprocessError):
                         pass
                 err_detail = (proc.stderr or proc.stdout or "").strip()[:300]
-                return {
+                err_resp: dict[str, Any] = {
                     "type": "error",
                     "code": "skwd_paper_apply_failed",
                     "command": "apply",
@@ -7614,6 +7722,11 @@ def handle_we_control(
                     "workshop_id": workshop_id,
                     "message": f"skwd-paper failed ({proc.returncode}): {err_detail or 'unknown error'}",
                 }
+                if daemon_restarted:
+                    err_resp["daemon_restarted"] = True
+                    if preserved_before_restart:
+                        err_resp["other_outputs_restored"] = other_outputs_restored
+                return err_resp
         return {
             "type": "done",
             "applied": True,

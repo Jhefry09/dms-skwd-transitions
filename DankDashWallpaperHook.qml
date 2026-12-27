@@ -638,11 +638,14 @@ Item {
                 if (!syncAgent.activeBridgeId()) {
                     syncPending = false;
                     lastSyncedBridgeKey = "";
+                    _requestedResolveIds = ({});
                     return;
                 }
                 syncPending = true;
-                if (force)
+                if (force) {
                     lastSyncedBridgeKey = "";
+                    _requestedResolveIds = ({});
+                }
                 Qt.callLater(() => {
                     if (syncAgent)
                         syncAgent.applySync();

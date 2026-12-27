@@ -606,6 +606,7 @@ PluginComponent {
         if (!root.enabled)
             return;
         root._powerProfileGen += 1;
+        root.bumpVideoBridgeGen("");
         root._staticSkipQueue = [];
         root._pendingPowerSkip = ({});
         root._powerSkipGuard = ({});
@@ -613,7 +614,6 @@ PluginComponent {
         if (root._activeDeferredApply && root._activeDeferredApply.powerRestoreKey) {
             const cancelledScr = root._activeDeferredApply.screenName;
             root._activeDeferredApply = null;
-            root.bumpVideoBridgeGen(cancelledScr);
             if (root._pendingApplyScreen === cancelledScr && root._pendingApplyPath !== "") {
                 root.cancelPendingApply();
             }
@@ -907,7 +907,19 @@ PluginComponent {
         return false;
     }
 
-    function schedulePowerSkipCommit(screenName, skippedPath, targetPath, profileGen) {
+    function isPowerSkipRequestCurrent(screenName, currentPath, profileGen) {
+        const effGen = (profileGen === undefined) ? root._powerProfileGen : profileGen;
+        if (!root.enabled || !screenName || effGen !== root._powerProfileGen || typeof SessionData === "undefined")
+            return false;
+        const liveRaw = SessionData.getMonitorWallpaper(screenName) || SessionData.wallpaperPath || "";
+        if (!liveRaw || !currentPath)
+            return false;
+        if (liveRaw !== currentPath && root.stripFileScheme(liveRaw) !== root.stripFileScheme(currentPath))
+            return false;
+        return root.shouldSkipWallpaperNow(liveRaw, "") !== "";
+    }
+
+    function schedulePowerSkipCommit(screenName, skippedPath, targetPath, profileGen, kind) {
         if (!screenName || !targetPath || typeof SessionData === "undefined")
             return;
         root._powerSkipSeq += 1;
@@ -917,6 +929,7 @@ PluginComponent {
             seq: seq,
             skippedPath: skippedPath || "",
             targetPath: targetPath,
+            kind: kind || "",
             profileGen: (profileGen === undefined) ? root._powerProfileGen : profileGen
         };
         root._pendingPowerSkip = map;
@@ -930,17 +943,9 @@ PluginComponent {
         const map = Object.assign({}, root._pendingPowerSkip);
         delete map[screenName];
         root._pendingPowerSkip = map;
-        if (!root.enabled || typeof SessionData === "undefined")
+        if (!root.isPowerSkipRequestCurrent(screenName, rec.skippedPath, rec.profileGen))
             return;
-        if (rec.profileGen !== undefined && rec.profileGen !== root._powerProfileGen)
-            return;
-        const currentRaw = SessionData.getMonitorWallpaper(screenName) || SessionData.wallpaperPath || "";
-        if (rec.skippedPath && currentRaw && currentRaw !== rec.skippedPath && root.shouldSkipWallpaperNow(currentRaw, "") === "") {
-            return;
-        }
-        if (root.shouldSkipWallpaperNow(currentRaw || rec.skippedPath, "") === "") {
-            return;
-        }
+        root.recordSavedAnimated(screenName, rec.skippedPath, rec.targetPath, rec.kind);
         root._committingApply = true;
         try {
             if (SessionData.perMonitorWallpaper && typeof SessionData.setMonitorWallpaper === "function") {
@@ -955,9 +960,7 @@ PluginComponent {
 
     function _applyPickedStaticWallpaper(screenName, currentPath, kind, prevStaticPath, entries, profileGen) {
         const effGen = (profileGen === undefined) ? root._powerProfileGen : profileGen;
-        if (effGen !== root._powerProfileGen)
-            return false;
-        if (root.shouldSkipWallpaperNow(currentPath, "") === "")
+        if (!root.isPowerSkipRequestCurrent(screenName, currentPath, effGen))
             return false;
         if (!Array.isArray(entries) || entries.length === 0)
             return false;
@@ -979,8 +982,7 @@ PluginComponent {
             return false;
         }
         root._staticSkipToastShown = false;
-        root.recordSavedAnimated(screenName, currentPath, picked, kind);
-        root.schedulePowerSkipCommit(screenName, currentPath, picked, effGen);
+        root.schedulePowerSkipCommit(screenName, currentPath, picked, effGen, kind);
         return true;
     }
 
@@ -996,6 +998,9 @@ PluginComponent {
         }
         if (entry.count >= 3) {
             console.warn("DmsSkwdTransitions power skip guard tripped on", screenName, "- keeping static bridge/poster");
+            if (kind === "video" && root.isVideoPath(currentPath)) {
+                root.requestVideoBridge(currentPath, screenName, true, true);
+            }
             return;
         }
         entry.count += 1;
@@ -1019,7 +1024,7 @@ PluginComponent {
         }
 
         root.prefetchFolderEntries(folder, recursive, screenName, entries => {
-            if (profileGen !== root._powerProfileGen || root.shouldSkipWallpaperNow(currentPath, "") === "")
+            if (!root.isPowerSkipRequestCurrent(screenName, currentPath, profileGen))
                 return;
             if (entries && entries.length > 0) {
                 root._applyPickedStaticWallpaper(screenName, currentPath, kind, prevStaticPath, entries, profileGen);
@@ -1080,7 +1085,7 @@ PluginComponent {
                         : (Array.isArray(data.files) ? data.files.map(p => ({ path: p, is_static: true })) : []);
                     root.storeFolderEntriesCache(req.folder, req.recursive, entries);
                     const reqGen = (req.profileGen === undefined) ? root._powerProfileGen : req.profileGen;
-                    if (reqGen !== root._powerProfileGen || root.shouldSkipWallpaperNow(req.currentPath, "") === "")
+                    if (!root.isPowerSkipRequestCurrent(req.screenName, req.currentPath, reqGen))
                         return;
                     if (entries.length === 0) {
                         if (!root._staticSkipToastShown && typeof ToastService !== "undefined" && typeof ToastService.showInfo === "function") {
@@ -1120,13 +1125,13 @@ PluginComponent {
             if (root._pendingApplyPath !== "") {
                 root.commitPendingApply(root._applySeq);
             }
+            root.bumpVideoBridgeGen("");
             stopAllWe();
         } else {
-            if (weEnabled) {
-                syncAllWeScreens();
-            }
-            if (videoPlaybackBackend === "skwd-paper") {
-                syncAllVideoScreens();
+            _lastAppliedPowerProfileKey = activePowerProfileKey;
+            applyActivePowerProfileToAllScreens();
+            if (videoPlaybackBackend === "skwd-paper" && root.effectiveVideoPolicy === "allow") {
+                syncAllVideoScreens(true);
             }
         }
     }
@@ -1162,6 +1167,7 @@ PluginComponent {
 
     onVideoPlaybackBackendChanged: {
         if (videoPlaybackBackend !== "skwd-paper") {
+            root._videoBridgeQueue = root._videoBridgeQueue.filter(e => e.purpose === "power-poster");
             const toRestore = {};
             const activeOuts = Object.keys(root.activeVideoMonitors);
             for (let i = 0; i < activeOuts.length; i++) {
@@ -1294,8 +1300,17 @@ PluginComponent {
     }
 
     function isVideoBridgeRequestCurrent(req) {
-        if (!req || req.gen !== root.currentVideoBridgeGen(req.screenName))
+        if (!req || !root.enabled || req.gen !== root.currentVideoBridgeGen(req.screenName))
             return false;
+        if (req.profileGen !== undefined && req.profileGen !== root._powerProfileGen)
+            return false;
+        if (req.purpose === "power-poster") {
+            if (root.effectiveVideoPolicy !== "static-poster" && root.effectiveVideoPolicy !== "skip")
+                return false;
+        } else {
+            if (root.videoPlaybackBackend !== "skwd-paper" || root.effectiveVideoPolicy !== "allow")
+                return false;
+        }
         if (typeof SessionData !== "undefined") {
             const curRaw = stripFileScheme(
                 req.screenName
@@ -1356,6 +1371,8 @@ PluginComponent {
             applyToDms: !!applyToDms,
             saveForPowerRestore: !!saveForPowerRestore,
             preserveCycling: effPreserve,
+            purpose: saveForPowerRestore ? "power-poster" : "playback",
+            profileGen: root._powerProfileGen,
             gen: gen,
             sessionPathAtRequest: sessionPathAtRequest
         });
@@ -1751,6 +1768,9 @@ PluginComponent {
         if (!screenName) return;
         const weId = extractWeBridgeId(wallpaperPath);
         if (weId !== "" && root.enabled && root.weEnabled && (root.effectiveWeScenePolicy === "allow" || root.effectiveWeScenePolicy === "optimize")) {
+            if (root.activeVideoMonitors[screenName]) {
+                setActiveVideoMonitor(screenName, "");
+            }
             setActiveWeMonitor(screenName, weId);
             const payload = {
                 action: "we_control",
@@ -1811,8 +1831,8 @@ PluginComponent {
         }
     }
 
-    function syncAllVideoScreens() {
-        if (!root.enabled || root.videoPlaybackBackend !== "skwd-paper")
+    function syncAllVideoScreens(onlyMissing) {
+        if (!root.enabled || root.videoPlaybackBackend !== "skwd-paper" || root.effectiveVideoPolicy !== "allow")
             return;
         for (let i = 0; i < Quickshell.screens.length; i++) {
             const scr = Quickshell.screens[i];
@@ -1820,8 +1840,11 @@ PluginComponent {
                 continue;
             const wp = resolveScreenWallpaper(scr.name);
             const raw = SessionData.getMonitorWallpaper(scr.name) || SessionData.wallpaperPath || "";
-            if (extractVideoBridgeId(wp) !== "") {
-                syncVideoForScreen(scr.name, wp);
+            const vidId = extractVideoBridgeId(wp);
+            if (vidId !== "") {
+                if (!onlyMissing || root.activeVideoMonitors[scr.name] !== vidId) {
+                    syncVideoForScreen(scr.name, wp);
+                }
             } else if (root.videoInterceptExternal && isVideoPath(raw)) {
                 requestVideoBridge(raw, scr.name, true);
             }

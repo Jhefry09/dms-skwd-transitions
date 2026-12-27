@@ -242,11 +242,13 @@ where
         }
 
         let sys_candidate = system_dir.join(&item.path);
-        let mut copy_src = verify_sha256(&sys_candidate, &item.sha256)?.then_some(sys_candidate);
+        let mut copy_src = verify_sha256(&sys_candidate, &item.sha256)
+            .unwrap_or(false)
+            .then_some(sys_candidate);
         if copy_src.is_none() && item.role == "runtime" {
             for &candidate in runtime_candidates {
                 let path = Path::new(candidate);
-                if verify_sha256(path, &item.sha256)? {
+                if verify_sha256(path, &item.sha256).unwrap_or(false) {
                     copy_src = Some(path.to_path_buf());
                     break;
                 }
@@ -514,5 +516,64 @@ mod tests {
 
         assert!(err.to_string().contains("simulated download failure"));
         assert!(!dest.join("pack.json").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_runtime_candidate_is_skipped_for_next_candidate() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("models");
+        std::fs::create_dir_all(&dest).unwrap();
+        let unreadable = dir.path().join("unreadable_libonnxruntime.so");
+        let readable = dir.path().join("readable_libonnxruntime.so");
+        std::fs::write(&unreadable, b"blocked").unwrap();
+        std::fs::write(&readable, b"valid-runtime").unwrap();
+        let expected_sha = cache::hash_file(&readable).unwrap();
+
+        std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::File::open(&unreadable).is_ok() {
+            std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o644)).unwrap();
+            return;
+        }
+
+        let lock_file = dir.path().join("models.lock.json");
+        std::fs::write(
+            &lock_file,
+            serde_json::json!({
+                "format": 1,
+                "subject_classes": [0],
+                "subject_confidence": 0.3,
+                "files": [
+                    {
+                        "path": "libonnxruntime.so",
+                        "role": "runtime",
+                        "size": 13,
+                        "sha256": expected_sha,
+                        "url": "https://example.invalid/libonnxruntime.so"
+                    }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let candidates = [unreadable.to_str().unwrap(), readable.to_str().unwrap()];
+        let res = run_fetch_with(
+            &lock_file,
+            &dest,
+            dir.path(),
+            &candidates,
+            |url, _, _| bail!("unexpected download for {url}"),
+            |path| path == dest.join("libonnxruntime.so").as_path(),
+        );
+        let _ = std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o644));
+        res.unwrap();
+
+        assert_eq!(std::fs::read(dest.join("libonnxruntime.so")).unwrap(), b"valid-runtime");
+        let pack: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dest.join("pack.json")).unwrap()).unwrap();
+        assert_eq!(pack["runtime"], "libonnxruntime.so");
     }
 }

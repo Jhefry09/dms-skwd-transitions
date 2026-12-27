@@ -1175,6 +1175,8 @@ DFloatingWindow {
             steamPropsOpen = false;
             return;
         }
+        if (steamPropsSaving)
+            return;
         steamOptOpen = false;
         steamPropsOpen = true;
         steamPropsLoading = true;
@@ -1204,6 +1206,8 @@ DFloatingWindow {
             steamOptOpen = false;
             return;
         }
+        if (steamOptSaving)
+            return;
         steamPropsOpen = false;
         steamOptOpen = true;
         steamOptLoading = true;
@@ -3861,7 +3865,7 @@ DFloatingWindow {
                                 text: "Customize"
                                 iconName: "tune"
                                 variant: root.steamPropsOpen ? "filled" : "tonal"
-                                enabled: root.detailItem !== null && !root.steamDeleteBusy
+                                enabled: root.detailItem !== null && !root.steamDeleteBusy && (!root.steamPropsSaving || root.steamPropsOpen)
                                 onClicked: root.toggleSteamProperties(root.detailItem.id)
                             }
 
@@ -3872,7 +3876,7 @@ DFloatingWindow {
                                 text: "Optimize"
                                 iconName: "memory"
                                 variant: root.steamOptOpen ? "filled" : "tonal"
-                                enabled: root.detailItem !== null && !root.steamDeleteBusy
+                                enabled: root.detailItem !== null && !root.steamDeleteBusy && (!root.steamOptSaving || root.steamOptOpen)
                                 onClicked: root.toggleSteamOpt(root.detailItem.id)
                             }
 

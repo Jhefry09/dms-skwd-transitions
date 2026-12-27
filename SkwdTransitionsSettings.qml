@@ -412,6 +412,8 @@ PluginSettings {
             scenePropsList = [];
             return;
         }
+        if (scenePropsSaving)
+            return;
         scenePropsTargetId = sid;
         scenePropsLoading = true;
         scenePropsError = "";
@@ -1622,6 +1624,7 @@ PluginSettings {
                         } else if (data.type === "done" && data.action === "steam_properties_set") {
                             root.sceneOptStatusMessage = data.reset ? "Scene properties reset." : "Scene properties saved.";
                             root.saveValue("weSceneOptNonce", Date.now());
+                            root.scenePropsSaving = false;
                             if (data.reset) {
                                 const sid = String(data.id || "");
                                 Qt.callLater(() => {
@@ -4422,6 +4425,7 @@ PluginSettings {
                                         iconName: "palette"
                                         variant: "tonal"
                                         buttonHeight: 28
+                                        enabled: !root.scenePropsSaving || root.scenePropsTargetId === String(sceneCard.modelData.id)
                                         onClicked: root.openScenePropsFor(sceneCard.modelData.id)
                                     }
                                 }
