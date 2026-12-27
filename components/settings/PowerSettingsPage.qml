@@ -17,7 +17,7 @@ CategoryPage {
             title: "Power & Performance Profiles"
             subtitle: "Automatically skip heavy wallpapers and switch to lightweight transitions on battery or power saver"
             iconName: "battery_saver"
-            expanded: false
+            expanded: true
 
             Rectangle {
                 width: parent.width

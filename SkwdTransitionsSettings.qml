@@ -1746,13 +1746,6 @@ PluginSettings {
                 onReleased: settingsShell.forceActiveFocus()
             }
 
-            ToggleSetting {
-                settingKey: "enabled"
-                label: "Enable Shader Transitions"
-                description: "Replaces instant wallpaper cuts with cinematic GPU shader animations."
-                defaultValue: true
-            }
-
             Row {
                 width: parent.width
                 spacing: Theme.spacingM

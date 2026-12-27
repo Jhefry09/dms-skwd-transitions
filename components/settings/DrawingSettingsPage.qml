@@ -18,6 +18,7 @@ CategoryPage {
             title: "Drawing Reveal & AI Engine"
             subtitle: "Ink/paper style, reveal wave, ONNX models & wallpaper cache"
             iconName: "brush"
+            expanded: true
 
             StyledText {
                 width: parent.width
