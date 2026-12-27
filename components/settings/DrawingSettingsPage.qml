@@ -16,7 +16,7 @@ CategoryPage {
         Column {
             width: parent.width
             spacing: Theme.spacingM
-            visible: settings.hasEffect("drawing") || autoProcessSetting.value
+            visible: drawingPage.view.filtering || settings.hasEffect("drawing") || autoProcessSetting.value
 
             StyledText {
                 width: parent.width
@@ -60,7 +60,7 @@ CategoryPage {
 
             SearchGate {
                 view: drawingPage.view
-                settingKeys: ["drawingInkStyle"]
+                settingKeys: ["drawingInkStyle", "drawingRainbowSpeed", "drawingInkColor"]
 
                 SelectionSetting {
                     id: inkStyleSetting
@@ -126,7 +126,7 @@ CategoryPage {
 
             SearchGate {
                 view: drawingPage.view
-                settingKeys: ["drawingPaperMode"]
+                settingKeys: ["drawingPaperMode", "drawingPaperColor", "drawingInkColor"]
 
                 SelectionSetting {
                     id: paperModeSetting
@@ -187,7 +187,7 @@ CategoryPage {
 
             SearchGate {
                 view: drawingPage.view
-                settingKeys: ["drawingRevealStyle"]
+                settingKeys: ["drawingRevealStyle", "drawingRefraction", "drawingLobes"]
 
                 SelectionSetting {
                     id: revealStyleSetting

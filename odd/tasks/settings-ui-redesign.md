@@ -21,6 +21,7 @@ Risk: item 6 (visual/layout regressions are not fully covered by an automated UI
 - [x] **T4** (S1-S3, S5) | Route: inline (worker unavailable) | Migrate Wallpaper Engine and Power into independent pages. | Commit: `168b5d8`, `c753433`
 - [x] **T5** (S4) | Route: inline | Add the cross-section search index, keyboard shortcuts and Advanced-fold integration after T1-T4. | Commit: `526304a` plus page integrations through `c753433`
 - [x] **T6** (S6) | Route: inline + native review slices (independent verifier unavailable) | Run structural/behavioral checks, review the complete diff and document results. | Commit: `526304a..c753433` (final docs follow-up)
+- [x] **T7** (S4) | Route: inline | Fix CodeRabbit search follow-ups: Enter leaves the filter on the selected page, and enabling controls remain reachable for dependent settings. | Commit: pending
 
 ## Log
 
@@ -35,6 +36,7 @@ Risk: item 6 (visual/layout regressions are not fully covered by an automated UI
 - **L9** (2026-12-27): Follow-up commit `d0b8d80` approved by native review lineage `review-5dc7f121a1623c35` (risk/readability/reliability). No blocking findings; the reviewer claims are informational and match the requested UI cleanup.
 - **L10** (2026-12-27): User clarified the collapsibles should be removed entirely, not left expanded. Removed the `SettingsSection` wrappers from Drawing & AI and Power in `92bcc61`; content is now flat like General. `qmllint` passes, DMS reload/open succeeds, and native review lineage `review-a26e7223e9916a7e` approved the change.
 - **L11** (2026-12-27): Verified the CodeRabbit question about the removed `enabled` toggle. DMS `PluginService.enablePlugin()` / `disablePlugin()` call `SettingsData.setPluginSetting(pluginId, "enabled", true|false)` (`PluginService.qml:914-921`, `:1020-1022`), and `PluginComponent.loadPluginData()` reads the same store through `SettingsData.getPluginSettingsForPlugin(pluginId)` (`PluginComponent.qml:129-134`). Live check: `plugins disable dmsSkwdTransitions` persisted `enabled: false`; `plugins enable dmsSkwdTransitions` persisted `enabled: true`; `plugin-scan status` returned `loaded daemon`. The DMS control is sufficient; no plugin-side toggle is needed.
+- **L12** (2026-12-27): CodeRabbit search findings fixed. `openFirst()` now reuses `open()` so Enter leaves filtering and shows only the selected page. Dependent settings now expose their enabling controls during search: Studio/standard/vortex color modes, drawing ink/paper/reveal selectors, video playback backend, and Wallpaper Engine enablement include their dependent keys in SearchGate; effect-specific section visibility and Drawing's outer visibility allow filtering to reveal the controls without removing their normal conditions.
 
 ## Non-blocking review findings
 

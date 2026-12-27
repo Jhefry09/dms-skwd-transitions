@@ -272,7 +272,7 @@ CategoryPage {
 
             SearchGate {
                 view: downloadsPage.view
-                settingKeys: ["videoPlaybackBackend"]
+                settingKeys: ["videoPlaybackBackend", "videoInterceptExternal", "videoOverviewLiveBlur"]
 
                 SelectionSetting {
                     id: videoPlaybackBackendSetting

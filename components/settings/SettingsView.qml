@@ -71,9 +71,7 @@ QtObject {
     function openFirst() {
         if (!firstResult)
             return;
-        current = firstResult.category;
-        litKey = firstResult.id;
-        litCount++;
+        open(firstResult.category, firstResult.id);
     }
 
     function updateSearch() {

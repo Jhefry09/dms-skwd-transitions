@@ -3282,6 +3282,8 @@ def prepare_video_bridge(
             "video_path": real_path,
             "bridge_path": str(cached["bridge_path"]),
             "session_path": session_path,
+            "session_path_is_alias": bool(session_path and session_path != str(cached["bridge_path"])),
+            "master_bridge_dir": str(bridges_dir),
             "cached": True,
         }
 
@@ -3351,6 +3353,8 @@ def prepare_video_bridge(
         "video_path": real_path,
         "bridge_path": str(bridge_path),
         "session_path": session_path,
+        "session_path_is_alias": bool(session_path and session_path != str(bridge_path)),
+        "master_bridge_dir": str(bridges_dir),
         "cached": False,
     }
 
@@ -3386,12 +3390,17 @@ def handle_video_bridge_resolve(
     if not video_file.is_file():
         raise DownloaderError(f"Original video file not found: {video_file}")
     bridge_path = str(entry.get("bridge_path") or "").strip() if isinstance(entry, dict) else ""
+    poster_available = bool(bridge_path and Path(bridge_path).is_file())
+    session_path = _video_bridge_session_path(video_path_raw, bridge_path, data_dir=data_dir) if poster_available else ""
     return {
         "type": "video_bridge_resolved",
         "video_id": video_id,
         "video_path": str(video_file.resolve()),
         "bridge_path": bridge_path,
-        "session_path": _video_bridge_session_path(video_path_raw, bridge_path, data_dir=data_dir) if bridge_path else "",
+        "master_bridge_dir": str(video_bridges_dir(data_dir)),
+        "poster_available": poster_available,
+        "session_path": session_path,
+        "session_path_is_alias": bool(session_path and session_path != bridge_path),
     }
 
 

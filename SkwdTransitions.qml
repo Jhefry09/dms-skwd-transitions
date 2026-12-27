@@ -502,6 +502,7 @@ PluginComponent {
     property var _videoResolveCurrent: null
     property var _videoBridgeSessionChecked: ({})
     property var _videoBridgeSessionPaths: ({})
+    property string _videoBridgeMasterDir: ""
     readonly property bool weOverviewBlurActive: CompositorService.isNiri
         && root.enabled
         && root.wePaperLayer === "background"
@@ -768,8 +769,7 @@ PluginComponent {
         const current = perMonitor
             ? String(SessionData.getMonitorCyclingSettings(screenName).folderPath || "")
             : String(SessionData.wallpaperCyclingFolderPath || "");
-        const internal = current.indexOf("/video-bridges") >= 0
-            || current.indexOf("/.dms-skwd-video-bridges") >= 0;
+        const internal = root.isInternalBridgeFolder(current);
         if (current === folder)
             return true;
         if (current !== "" && !internal)
@@ -795,6 +795,22 @@ PluginComponent {
         const next = Object.assign({}, root._videoBridgeSessionPaths);
         next[cleanId] = cleanPath;
         root._videoBridgeSessionPaths = next;
+    }
+
+    function isInternalBridgeFolder(folder) {
+        const clean = stripFileScheme(folder).replace(/\/+$/, "");
+        if (!clean)
+            return false;
+        const master = stripFileScheme(root._videoBridgeMasterDir).replace(/\/+$/, "");
+        if (master !== "" && (clean === master || clean.indexOf(master + "/") === 0))
+            return true;
+        for (const id in root._videoBridgeSessionPaths) {
+            const session = stripFileScheme(root._videoBridgeSessionPaths[id]);
+            const slash = session.lastIndexOf("/");
+            if (slash > 0 && clean === session.substring(0, slash))
+                return true;
+        }
+        return false;
     }
 
     function isSessionBridgePath(path) {
@@ -1563,7 +1579,7 @@ PluginComponent {
             setActiveWeMonitor(screenName, "");
             setActiveVideoMonitor(screenName, vidId);
             const knownSource = root._videoBridgeSourceById[vidId] || "";
-            if (knownSource) {
+            if (knownSource && root.isSessionBridgePath(wallpaperPath)) {
                 root.setCyclingFolderForVideoSource(knownSource, screenName);
             }
             if (!root.isSessionBridgePath(wallpaperPath)) {
@@ -1645,11 +1661,14 @@ PluginComponent {
                 try {
                     const res = JSON.parse(lines[lines.length - 1]);
                     if (res.type === "video_bridge" && (res.session_path || res.bridge_path)) {
+                        if (res.master_bridge_dir)
+                            root._videoBridgeMasterDir = String(res.master_bridge_dir);
                         if (res.video_id && res.video_path) {
                             const srcMap = Object.assign({}, root._videoBridgeSourceById);
                             srcMap[String(res.video_id).toLowerCase()] = String(res.video_path);
                             root._videoBridgeSourceById = srcMap;
-                            root.rememberVideoBridgeSessionPath(res.video_id, res.session_path || "");
+                            if (res.session_path_is_alias === true)
+                                root.rememberVideoBridgeSessionPath(res.video_id, res.session_path || "");
                         }
                         if (!root.isVideoBridgeRequestCurrent(req)) {
                             return;
@@ -1768,21 +1787,25 @@ PluginComponent {
                         const srcMap = Object.assign({}, root._videoBridgeSourceById);
                         srcMap[req.videoId] = vp;
                         root._videoBridgeSourceById = srcMap;
-                        const sessionPath = String(res.session_path || "");
+                        if (res.master_bridge_dir)
+                            root._videoBridgeMasterDir = String(res.master_bridge_dir);
+                        const posterAvailable = res.poster_available === true;
+                        const sessionPath = posterAvailable ? String(res.session_path || "") : "";
                         const masterPath = String(res.bridge_path || "");
-                        if (sessionPath)
+                        if (sessionPath && res.session_path_is_alias === true)
                             root.rememberVideoBridgeSessionPath(req.videoId, sessionPath);
                         if (req.applyAfterResolve === false) {
-                            if (req.screenName) {
+                            if (req.screenName && root.enabled) {
                                 const currentWp = root.resolveScreenWallpaper(req.screenName);
                                 const currentPath = root.stripFileScheme(currentWp);
                                 const legacyMaster = masterPath !== "" && currentPath === masterPath;
                                 const knownSession = root.isSessionBridgePath(currentWp);
+                                if (knownSession)
+                                    root.setCyclingFolderForVideoSource(vp, req.screenName);
                                 if (sessionPath !== ""
                                     && root.extractVideoBridgeId(currentWp) === req.videoId
                                     && currentPath !== sessionPath
                                     && (legacyMaster || knownSession)) {
-                                    root.setCyclingFolderForVideoSource(vp, req.screenName);
                                     root.enqueueDeferredApply({
                                         path: sessionPath,
                                         screenName: req.screenName,
@@ -2059,8 +2082,11 @@ PluginComponent {
                         srcMap[String(msg.video_id).toLowerCase()] = String(msg.video_path);
                         root._videoBridgeSourceById = srcMap;
                         const videoOutput = String(msg.output || "");
-                        if (videoOutput)
-                            root.setCyclingFolderForVideoSource(String(msg.video_path), videoOutput);
+                        if (root.enabled && videoOutput) {
+                            const currentVideoWp = root.resolveScreenWallpaper(videoOutput);
+                            if (root.extractVideoBridgeId(currentVideoWp) === String(msg.video_id).toLowerCase())
+                                root.setCyclingFolderForVideoSource(String(msg.video_path), videoOutput);
+                        }
                     }
                     if (msg.type === "error") {
                         const errMsg = String(msg.message || msg.code || "control error");

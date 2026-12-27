@@ -4843,6 +4843,8 @@ class CodeRabbitAuditFixesTests(unittest.TestCase):
             self.assertEqual(session_path.parent, wallpapers / ".dms-skwd-video-bridges")
             self.assertTrue(session_path.is_file())
             self.assertEqual(session_path.resolve(), Path(res["bridge_path"]).resolve())
+            self.assertEqual(res["master_bridge_dir"], str(data_dir / "video-bridges"))
+            self.assertTrue(res["session_path_is_alias"])
 
             cached = wd.prepare_video_bridge(
                 str(video),
@@ -4859,11 +4861,40 @@ class CodeRabbitAuditFixesTests(unittest.TestCase):
             )
             self.assertEqual(resolved["bridge_path"], res["bridge_path"])
             self.assertEqual(resolved["session_path"], res["session_path"])
+            self.assertTrue(resolved["poster_available"])
 
             listing = wd.handle_list_static_wallpapers(
                 {"folder": str(wallpapers), "recursive": True}
             )
             self.assertEqual(listing["count"], 0)
+
+    def test_video_bridge_resolve_requires_existing_poster(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "data"
+            wallpapers = root / "wallpapers"
+            wallpapers.mkdir()
+            video = wallpapers / "clip.mp4"
+            video.write_bytes(b"video")
+
+            def fake_run(argv: list[str], **kwargs):
+                Path(argv[-1]).write_bytes(b"\xff\xd8\xff\xe0fakejpeg")
+                return _FakeCompletedProcess(0)
+
+            res = wd.prepare_video_bridge(
+                str(video),
+                data_dir=data_dir,
+                which=lambda n: "/usr/bin/ffmpeg" if n == "ffmpeg" else None,
+                run_cmd=fake_run,
+            )
+            Path(res["bridge_path"]).unlink()
+
+            resolved = wd.handle_video_bridge_resolve(
+                {"video_id": res["video_id"]},
+                data_dir=data_dir,
+            )
+            self.assertFalse(resolved["poster_available"])
+            self.assertEqual(resolved["session_path"], "")
 
     def test_video_bridge_session_path_never_replaces_user_path(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -4888,6 +4919,7 @@ class CodeRabbitAuditFixesTests(unittest.TestCase):
                 run_cmd=fake_run,
             )
             self.assertEqual(res["session_path"], res["bridge_path"])
+            self.assertFalse(res["session_path_is_alias"])
             self.assertTrue((user_path / "keep.txt").is_file())
             self.assertFalse(user_path.is_symlink())
 

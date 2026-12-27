@@ -589,7 +589,7 @@ CategoryPage {
 
             SearchGate {
                 view: wallpaperEnginePage.view
-                settingKeys: ["weEnabled"]
+                settingKeys: ["weEnabled", "steamApiKey", "steamDownloadMode", "steamUsername", "steamWorkshopDir", "weMute", "wePaperLayer"]
 
                 ToggleSetting {
                     id: weEnabledSetting

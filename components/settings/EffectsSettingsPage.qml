@@ -135,11 +135,11 @@ CategoryPage {
 
     SearchGate {
         view: effectsPage.view
-        settingKeys: ["studioColorMode"]
+        settingKeys: ["studioColorMode", "cutoutBgColor", "cutoutAccent1Color", "cutoutAccent2Color", "slatBgColor", "slatEdgeColor", "relaySeamColor", "arcadeBgColor", "arcadeFloorColor", "arcadeColumnColor", "arcadeStoneColor", "heartFillColor", "heartBorderColor", "heartFrameColor", "heartWashColor"]
 
         SelectionSetting {
             id: studioColorModeSetting
-            visible: settings.hasAnyStudio()
+            visible: effectsPage.view.filtering || settings.hasAnyStudio()
             settingKey: "studioColorMode"
             label: "Studio Color Palette"
             description: "Keep original Skwd colors, follow your active DMS/Matugen theme, or customize per transition below."
@@ -157,7 +157,7 @@ CategoryPage {
         settingKeys: ["cutoutAccent1Color", "cutoutAccent2Color", "cutoutBgColor", "cutoutLobes", "cutoutMonochrome"]
 
         SettingsSection {
-            visible: settings.hasEffect("photo-cutout")
+            visible: effectsPage.view.filtering || settings.hasEffect("photo-cutout")
             title: "Photo Cutout (Studio)"
             subtitle: "Scallop lobes, monochrome phase & cutout colors"
             iconName: "content_cut"
@@ -245,7 +245,7 @@ CategoryPage {
         settingKeys: ["slatBgColor", "slatCount", "slatEdgeColor"]
 
         SettingsSection {
-            visible: settings.hasEffect("slat-turn")
+            visible: effectsPage.view.filtering || settings.hasEffect("slat-turn")
             title: "Spinning Slats 3D (Studio)"
             subtitle: "Slat count & 3D edge/backdrop colors"
             iconName: "view_column"
@@ -308,7 +308,7 @@ CategoryPage {
         settingKeys: ["relaySeamColor", "relayZoom"]
 
         SettingsSection {
-            visible: settings.hasEffect("crop-relay")
+            visible: effectsPage.view.filtering || settings.hasEffect("crop-relay")
             title: "Crop Relay (Studio)"
             subtitle: "Sliding band zoom & seam divider color"
             iconName: "crop"
@@ -358,7 +358,7 @@ CategoryPage {
         settingKeys: ["arcadeBgColor", "arcadeColumnColor", "arcadeFloorColor", "arcadeStoneColor"]
 
         SettingsSection {
-            visible: settings.hasEffect("sunlit-arcade")
+            visible: effectsPage.view.filtering || settings.hasEffect("sunlit-arcade")
             title: "Sunlit Arcade 3D (Studio)"
             subtitle: "3D architectural palette (sky, floor, columns & stone)"
             iconName: "account_balance"
@@ -431,7 +431,7 @@ CategoryPage {
         settingKeys: ["heartBorderColor", "heartFillColor", "heartFrameColor", "heartWashColor"]
 
         SettingsSection {
-            visible: settings.hasEffect("paper-heart")
+            visible: effectsPage.view.filtering || settings.hasEffect("paper-heart")
             title: "Framed Paper Heart (Studio)"
             subtitle: "Heart fill, paper border, ink frame & background wash"
             iconName: "favorite"
@@ -504,14 +504,14 @@ CategoryPage {
         settingKeys: ["standardColorMode", "standardTintColor"]
 
         SettingsSection {
-            visible: settings.hasColorStandard()
+            visible: effectsPage.view.filtering || settings.hasColorStandard()
             title: "Standard Transitions Style"
             subtitle: "Tint / fade color for Ink Splash, Inkwell Drop, Circle Crop, Puzzle Flip & Fade Color"
             iconName: "palette"
 
             SearchGate {
                 view: effectsPage.view
-                settingKeys: ["standardColorMode"]
+                settingKeys: ["standardColorMode", "standardTintColor"]
 
                 SelectionSetting {
                     id: standardColorModeSetting
@@ -547,7 +547,7 @@ CategoryPage {
         settingKeys: ["sandDensity"]
 
         SettingsSection {
-            visible: settings.hasAnySandSelected()
+            visible: effectsPage.view.filtering || settings.hasAnySandSelected()
             title: "Sand 3D"
             subtitle: "Particle grain density for all 9 Sand 3D transitions"
             iconName: "grain"
@@ -576,7 +576,7 @@ CategoryPage {
         settingKeys: ["vortexChromatic", "vortexColorMode", "vortexGlowPrimary", "vortexGlowSecondary", "vortexTwist"]
 
         SettingsSection {
-            visible: settings.hasEffect("cosmic-vortex")
+            visible: effectsPage.view.filtering || settings.hasEffect("cosmic-vortex")
             title: "Cosmic Vortex"
             subtitle: "Gravitational twist, chromatic split & nebula glow colors"
             iconName: "cyclone"
@@ -615,7 +615,7 @@ CategoryPage {
 
             SearchGate {
                 view: effectsPage.view
-                settingKeys: ["vortexColorMode"]
+                settingKeys: ["vortexColorMode", "vortexGlowPrimary", "vortexGlowSecondary"]
 
                 SelectionSetting {
                     id: vortexColorModeSetting
@@ -664,7 +664,7 @@ CategoryPage {
         settingKeys: ["glitchChromatic", "glitchRows", "glitchScale"]
 
         SettingsSection {
-            visible: settings.hasEffect("glitch")
+            visible: effectsPage.view.filtering || settings.hasEffect("glitch")
             title: "Digital Glitch"
             subtitle: "Slice displacement, chromatic split & scanline density"
             iconName: "bolt"
