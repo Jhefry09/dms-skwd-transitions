@@ -12,12 +12,9 @@ CategoryPage {
         view: powerPage.view
         settingKeys: ["powerProfileOverride", "powerProfilesEnabled", "powerRestoreWallpaperOnAC"]
 
-        SettingsSection {
-            id: powerProfilesSection
-            title: "Power & Performance Profiles"
-            subtitle: "Automatically skip heavy wallpapers and switch to lightweight transitions on battery or power saver"
-            iconName: "battery_saver"
-            expanded: true
+        Column {
+            width: parent.width
+            spacing: Theme.spacingM
 
             Rectangle {
                 width: parent.width

@@ -13,12 +13,10 @@ CategoryPage {
         view: drawingPage.view
         settingKeys: ["autoProcessAI", "drawingChoreography", "drawingDetailLevel", "drawingDevice", "drawingDryMs", "drawingDurationMs", "drawingFallback", "drawingFocusMode", "drawingInkColor", "drawingInkIntensity", "drawingInkStyle", "drawingLobes", "drawingModelProfile", "drawingPaperColor", "drawingPaperGrain", "drawingPaperMode", "drawingPenCount", "drawingRainbowSpeed", "drawingRefraction", "drawingRevealStyle", "drawingSketchRatio", "wallpapersFolder"]
 
-        SettingsSection {
+        Column {
+            width: parent.width
+            spacing: Theme.spacingM
             visible: settings.hasEffect("drawing") || autoProcessSetting.value
-            title: "Drawing Reveal & AI Engine"
-            subtitle: "Ink/paper style, reveal wave, ONNX models & wallpaper cache"
-            iconName: "brush"
-            expanded: true
 
             StyledText {
                 width: parent.width

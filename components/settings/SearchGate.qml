@@ -62,5 +62,6 @@ Item {
     Column {
         id: contentColumn
         width: parent.width
+        spacing: Theme.spacingM
     }
 }
