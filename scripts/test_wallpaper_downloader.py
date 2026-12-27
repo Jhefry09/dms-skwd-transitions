@@ -5459,6 +5459,7 @@ class CodeRabbitAuditFixesTests(unittest.TestCase):
                         self.assertEqual(res["code"], "skwd_paper_apply_failed")
                         self.assertTrue(res["daemon_restarted"])
                         self.assertTrue(res["other_outputs_restored"])
+                        self.assertEqual(res["preserved_outputs"], ["HDMI-A-5"])
                         self.assertEqual(len(apply_manifests), 2)
                         rollback = apply_manifests[1]
                         self.assertTrue(rollback["replace_all"])
@@ -5562,6 +5563,7 @@ class CodeRabbitAuditFixesTests(unittest.TestCase):
                         self.assertEqual(res["code"], "skwd_paper_apply_failed")
                         self.assertTrue(res["daemon_restarted"])
                         self.assertTrue(res["other_outputs_restored"])
+                        self.assertEqual(res["preserved_outputs"], ["HDMI-A-5"])
                         self.assertEqual(len(apply_manifests), 2)
                         rollback = apply_manifests[1]
                         self.assertTrue(rollback["replace_all"])

@@ -7482,6 +7482,9 @@ def handle_we_control(
                     err_resp["daemon_restarted"] = True
                     if preserved_before_restart:
                         err_resp["other_outputs_restored"] = other_outputs_restored
+                        err_resp["preserved_outputs"] = sorted(
+                            {str(out) for entry in preserved_before_restart for out in (entry.get("outputs") or []) if out}
+                        )
                 return err_resp
         return {
             "type": "done",
@@ -7758,6 +7761,9 @@ def handle_we_control(
                     err_resp["daemon_restarted"] = True
                     if preserved_before_restart:
                         err_resp["other_outputs_restored"] = other_outputs_restored
+                        err_resp["preserved_outputs"] = sorted(
+                            {str(out) for entry in preserved_before_restart for out in (entry.get("outputs") or []) if out}
+                        )
                 return err_resp
         return {
             "type": "done",

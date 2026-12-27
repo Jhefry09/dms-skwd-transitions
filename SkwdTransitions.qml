@@ -1700,7 +1700,6 @@ PluginComponent {
                         if (req.powerRestoreKey) {
                             if (!root.enabled
                                     || (req.profileGen !== undefined && req.profileGen !== root._powerProfileGen)
-                                    || root.videoPlaybackBackend === "skwd-paper"
                                     || root.effectiveVideoPolicy !== "allow") {
                                 return;
                             }
@@ -1718,14 +1717,15 @@ PluginComponent {
                                 }
                                 return;
                             }
+                            const useSkwdBridge = root.videoPlaybackBackend === "skwd-paper";
                             root.enqueueDeferredApply({
-                                path: vp,
+                                path: useSkwdBridge ? savedRec.originalPath : vp,
                                 screenName: req.screenName,
                                 preserveCycling: !!req.preserveCycling,
-                                bypassBridge: true,
+                                bypassBridge: !useSkwdBridge,
                                 powerRestoreKey: req.powerRestoreKey,
                                 expectedOriginalPath: req.expectedOriginalPath,
-                                requireNonSkwdBackend: true
+                                requireNonSkwdBackend: !useSkwdBridge
                             });
                             return;
                         }
@@ -2014,6 +2014,27 @@ PluginComponent {
                                         } else if (errVidId) {
                                             root.restoreOriginalVideoOnScreen(errOut, errVidId, true, true);
                                         }
+                                    }
+                                }
+                            }
+                        }
+                        if (msg.daemon_restarted === true && msg.other_outputs_restored === false && Array.isArray(msg.preserved_outputs)) {
+                            for (let i = 0; i < msg.preserved_outputs.length; i++) {
+                                const pOut = String(msg.preserved_outputs[i] || "");
+                                if (!pOut || pOut === errOut)
+                                    continue;
+                                if (root._weQueue.some(e => e.output === pOut))
+                                    continue;
+                                if (root.activeWeMonitors[pOut])
+                                    root.setActiveWeMonitor(pOut, "");
+                                if (root.activeVideoMonitors[pOut])
+                                    root.setActiveVideoMonitor(pOut, "");
+                                if (root.enabled) {
+                                    const pWp = root.resolveScreenWallpaper(pOut);
+                                    if (root.extractWeBridgeId(pWp) !== "") {
+                                        root.syncWeForScreen(pOut, pWp);
+                                    } else if (root.extractVideoBridgeId(pWp) !== "") {
+                                        root.syncVideoForScreen(pOut, pWp);
                                     }
                                 }
                             }
@@ -3965,7 +3986,11 @@ PluginComponent {
         if (prevSeq > 0)
             root.releasePreCoverRequested(prevSeq);
         if (root._activeDeferredApply) {
+            const interrupted = root._activeDeferredApply;
             root._activeDeferredApply = null;
+            if (interrupted.powerRestoreKey && !root._deferredApplyQueue.some(e => e.screenName === interrupted.screenName)) {
+                root._deferredApplyQueue = [interrupted].concat(root._deferredApplyQueue);
+            }
         }
         if (root._deferredApplyQueue.length > 0) {
             Qt.callLater(() => root.drainDeferredApplyQueue());
@@ -4010,7 +4035,7 @@ PluginComponent {
             }
             const canRestoreWe = rec.kind === "we" && (root.effectiveWeScenePolicy === "allow" || root.effectiveWeScenePolicy === "optimize");
             const canRestoreVideo = rec.kind === "video" && root.effectiveVideoPolicy === "allow";
-            if ((!canRestoreWe && !canRestoreVideo) || (entry.requireNonSkwdBackend && root.videoPlaybackBackend === "skwd-paper")) {
+            if (!canRestoreWe && !canRestoreVideo) {
                 Qt.callLater(() => root.drainDeferredApplyQueue());
                 return;
             }
@@ -4025,6 +4050,11 @@ PluginComponent {
                 }
                 Qt.callLater(() => root.drainDeferredApplyQueue());
                 return;
+            }
+            if (entry.requireNonSkwdBackend && root.videoPlaybackBackend === "skwd-paper") {
+                entry.path = rec.originalPath;
+                entry.bypassBridge = false;
+                entry.requireNonSkwdBackend = false;
             }
         } else {
             if (entry.requireNonSkwdBackend && root.videoPlaybackBackend === "skwd-paper") {
