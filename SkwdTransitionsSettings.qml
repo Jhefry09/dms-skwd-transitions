@@ -7,6 +7,7 @@ import qs.Modules.Plugins
 import qs.Modals.FileBrowser
 import qs.DCommon.Widgets as DCommon
 import qs.Widgets
+import "./components/settings"
 
 PluginSettings {
     id: root
@@ -60,6 +61,7 @@ PluginSettings {
 
     property bool videoOptStatusLoaded: false
     property bool videoOptStatusLoading: false
+    property bool videoOptSectionExpanded: false
     property bool videoOptFfmpegReady: false
     property bool videoOptFfprobeReady: false
     property string videoOptEncoderName: ""
@@ -327,11 +329,7 @@ PluginSettings {
             action: "we_scene_opt_list",
             workshop_dir: String(root.loadValue("steamWorkshopDir", "") || ""),
             scene_opt: root.sceneOptConfigPayload(),
-            gpu_preference: String(
-                (typeof weGpuPreferenceSetting !== "undefined" && weGpuPreferenceSetting.value)
-                    ? weGpuPreferenceSetting.value
-                    : root.loadValue("weGpuPreference", "auto-igpu")
-            || "auto-igpu")
+            gpu_preference: String(root.loadValue("weGpuPreference", "auto-igpu") || "auto-igpu")
         };
         sceneOptListProc.running = true;
     }
@@ -734,13 +732,9 @@ PluginSettings {
     }
 
     function resolvedFolder() {
-        const configured = stripFileScheme(String(folderSetting.value || "").trim());
+        const configured = stripFileScheme(String(root.loadValue("wallpapersFolder", "") || "").trim());
         if (configured !== "") return configured;
-        const dl = stripFileScheme(String(
-            (typeof downloadFolderSetting !== "undefined" && downloadFolderSetting.value !== undefined)
-                ? downloadFolderSetting.value
-                : root.loadValue("downloadFolder", "")
-        || "").trim());
+        const dl = stripFileScheme(String(root.loadValue("downloadFolder", "") || "").trim());
         if (dl !== "") return dl;
         if (typeof SessionData !== "undefined") {
             const cycling = stripFileScheme(String(SessionData.wallpaperCyclingFolderPath || "").trim());
@@ -775,18 +769,10 @@ PluginSettings {
     }
 
     function resolvedDownloadDir() {
-        const dl = stripFileScheme(String(
-            (typeof downloadFolderSetting !== "undefined" && downloadFolderSetting.value !== undefined)
-                ? downloadFolderSetting.value
-                : root.loadValue("downloadFolder", "")
-        || "").trim());
+        const dl = stripFileScheme(String(root.loadValue("downloadFolder", "") || "").trim());
         if (dl !== "")
             return dl;
-        const wf = stripFileScheme(String(
-            (typeof folderSetting !== "undefined" && folderSetting.value !== undefined)
-                ? folderSetting.value
-                : root.loadValue("wallpapersFolder", "")
-        || "").trim());
+        const wf = stripFileScheme(String(root.loadValue("wallpapersFolder", "") || "").trim());
         if (wf !== "")
             return wf;
         if (typeof SessionData !== "undefined") {
@@ -804,26 +790,12 @@ PluginSettings {
     }
 
     function videoOptConfigPayload(enabledOverride) {
-        const resVal = String(
-            (typeof videoMaxResolutionSetting !== "undefined" && videoMaxResolutionSetting.value)
-                ? videoMaxResolutionSetting.value
-                : root.loadValue("videoMaxResolution", "1080p")
-        ).trim().toLowerCase() || "1080p";
-        const fpsStr = String(
-            (typeof videoMaxFpsSetting !== "undefined" && videoMaxFpsSetting.value !== undefined && videoMaxFpsSetting.value !== "")
-                ? videoMaxFpsSetting.value
-                : root.loadValue("videoMaxFps", "30")
-        ).trim();
+        const resVal = String(root.loadValue("videoMaxResolution", "1080p") || "1080p").trim().toLowerCase() || "1080p";
+        const fpsStr = String(root.loadValue("videoMaxFps", "30") || "30").trim();
         const fpsParsed = parseInt(fpsStr, 10);
         const maxFps = isNaN(fpsParsed) ? 30 : fpsParsed;
-        const encVal = String(
-            (typeof videoEncoderModeSetting !== "undefined" && videoEncoderModeSetting.value)
-                ? videoEncoderModeSetting.value
-                : root.loadValue("videoEncoderMode", "auto")
-        ).trim().toLowerCase() || "auto";
-        const stripVal = (typeof videoStripAudioSetting !== "undefined")
-            ? !!videoStripAudioSetting.value
-            : !!root.loadValue("videoStripAudio", true);
+        const encVal = String(root.loadValue("videoEncoderMode", "auto") || "auto").trim().toLowerCase() || "auto";
+        const stripVal = !!root.loadValue("videoStripAudio", true);
         const enabledVal = enabledOverride !== undefined
             ? !!enabledOverride
             : !!root.loadValue("videoOptimizeEnabled", false);
@@ -844,11 +816,11 @@ PluginSettings {
     }
 
     function appendPrepOptionArgs(cmd) {
-        cmd.push("--device", deviceSetting.value || "auto");
-        cmd.push("--profile", profileSetting.value || "full");
-        cmd.push("--choreography", choreographySetting.value || "subject-first");
-        cmd.push("--pens", String(Math.round(penCountSetting.value || 5)));
-        cmd.push("--detail", detailSetting.value || "full");
+        cmd.push("--device", root.loadValue("drawingDevice", "auto") || "auto");
+        cmd.push("--profile", root.loadValue("drawingModelProfile", "full") || "full");
+        cmd.push("--choreography", root.loadValue("drawingChoreography", "subject-first") || "subject-first");
+        cmd.push("--pens", String(Math.round(Number(root.loadValue("drawingPenCount", 5)) || 5)));
+        cmd.push("--detail", root.loadValue("drawingDetailLevel", "full") || "full");
     }
 
     function prepareSelectedFiles(paths) {
@@ -942,7 +914,7 @@ PluginSettings {
             root.videoOptBatchError = "";
         }
 
-        if (videoOptSection.expanded && !root.videoOptBatchBusy) {
+        if (root.videoOptSectionExpanded && !root.videoOptBatchBusy) {
             root.refreshVideoOptStatus();
         } else {
             root.videoOptStatusLoading = false;
@@ -1041,6 +1013,23 @@ PluginSettings {
             weInstallProc.running = false;
         if (weStatusProc.running)
             weStatusProc.running = false;
+    }
+
+    readonly property alias fetchProcess: fetchProc
+    readonly property alias workProcess: workProc
+    readonly property alias clearProcess: clearProc
+    readonly property alias statusProcess: statusProc
+    readonly property alias weInstallProcess: weInstallProc
+    readonly property alias weStopProcess: weStopProc
+
+    function reloadSettingsTree(item) {
+        if (!item)
+            return;
+        if (typeof item.loadValue === "function")
+            item.loadValue();
+        const children = item.children || [];
+        for (let i = 0; i < children.length; i++)
+            reloadSettingsTree(children[i]);
     }
 
     Item {
@@ -1444,7 +1433,7 @@ PluginSettings {
                     const err = (videoOptBatchStderr.text || "").trim();
                     root.videoOptBatchError = err !== "" ? err : ("Batch optimization failed (exit " + exitCode + ")");
                 }
-                if (videoOptSection.expanded) {
+                if (root.videoOptSectionExpanded) {
                     root.refreshVideoOptStatus();
                 } else {
                     root.videoOptStatusLoaded = false;
@@ -1699,255 +1688,134 @@ PluginSettings {
         }
     }
 
-    StyledText {
-        width: parent.width
-        text: "Skwd Transitions & GPU Shaders"
-        font.pixelSize: Theme.fontSizeLarge
-        font.weight: Font.Bold
-        color: Theme.surfaceText
+    SettingsView {
+        id: settingsView
+        pluginId: root.pluginId
+        categories: [
+            { id: "general", icon: "tune", name: "General", help: "Everyday transition behavior" },
+            { id: "effects", icon: "auto_awesome_motion", name: "Effects", help: "Choose and tune transitions" }
+        ]
     }
 
-    StyledText {
-        width: parent.width
-        text: "Autonomous GPU shader animations and neural-guided progressive drawing reveal."
-        font.pixelSize: Theme.fontSizeSmall
-        color: Theme.surfaceVariantText
-        wrapMode: Text.WordWrap
-    }
+    FocusScope {
+        id: settingsShell
+        width: parent ? parent.width : 0
+        implicitHeight: shellColumn.implicitHeight
 
-    ToggleSetting {
-        settingKey: "enabled"
-        label: "Enable Shader Transitions"
-        description: "Replaces instant wallpaper cuts with cinematic GPU shader animations."
-        defaultValue: true
-    }
+        Component.onCompleted: {
+            settingsView.compact = width < 560;
+            if (root.pluginService)
+                root.reloadSettingsTree(settingsShell);
+        }
+        onWidthChanged: settingsView.compact = width < 560
 
-    Rectangle {
-        id: effectsCard
-        width: parent.width
-        implicitHeight: effectsCardCol.implicitHeight + Theme.spacingM * 2
-        radius: Theme.cornerRadius
-        color: Theme.cardSurface
-        border.width: 1
-        border.color: Theme.outlineMedium
-
-        function loadValue() {
-            const rawSel = root.loadValue("selectedEffects", null);
-            const legacyEff = root.loadValue("effect", "slat-turn");
-            root.selectedEffects = root.normalizeEffects(rawSel, legacyEff);
+        Connections {
+            target: root
+            function onPluginServiceChanged() {
+                if (root.pluginService)
+                    root.reloadSettingsTree(settingsShell);
+            }
         }
 
-        Component.onCompleted: loadValue()
-
         Column {
-            id: effectsCardCol
-            anchors.left: parent.left
-            anchors.right: parent.right
-            anchors.top: parent.top
-            anchors.margins: Theme.spacingM
-            spacing: Theme.spacingS
+            id: shellColumn
+            width: parent.width
+            spacing: Theme.spacingM
 
-            StyledText {
-                width: parent.width
-                text: "Transition Effects"
-                font.pixelSize: Theme.fontSizeMedium
-                font.weight: Font.Bold
-                color: Theme.surfaceText
-            }
-
-            StyledText {
-                width: parent.width
-                text: root.selectedEffects.length === 1
-                      ? ("Single mode: " + root.effectLabel(root.selectedEffects[0]) + " (pick more than 1 for random mode)")
-                      : ("Random mode: " + root.selectedEffects.length + " selected (rotates randomly without repeats)")
-                font.pixelSize: Theme.fontSizeSmall
-                color: Theme.surfaceVariantText
-                wrapMode: Text.WordWrap
-            }
-
-            Flow {
+            Column {
                 width: parent.width
                 spacing: Theme.spacingXS
 
-                Repeater {
-                    model: root.effectFamilies
+                StyledText {
+                    width: parent.width
+                    text: "Skwd Transitions"
+                    font.pixelSize: Theme.fontSizeLarge
+                    font.weight: Font.Bold
+                    color: Theme.surfaceText
+                }
 
-                    delegate: DCommon.DButton {
-                        required property var modelData
-                        text: root.familyButtonText(modelData)
-                        variant: root.activeFamilyTab === modelData.id ? "filled" : "tonal"
-                        onClicked: root.activeFamilyTab = modelData.id
+                StyledText {
+                    width: parent.width
+                    text: "GPU wallpaper transitions, progressive drawing, downloads and performance controls."
+                    font.pixelSize: Theme.fontSizeSmall
+                    color: Theme.surfaceVariantText
+                    wrapMode: Text.WordWrap
+                }
+            }
+
+            SearchField {
+                id: searchField
+                width: parent.width
+                view: settingsView
+                onReleased: settingsShell.forceActiveFocus()
+            }
+
+            ToggleSetting {
+                settingKey: "enabled"
+                label: "Enable Shader Transitions"
+                description: "Replaces instant wallpaper cuts with cinematic GPU shader animations."
+                defaultValue: true
+            }
+
+            Row {
+                width: parent.width
+                spacing: Theme.spacingM
+
+                CategoryRail {
+                    id: categoryRail
+                    view: settingsView
+                }
+
+                Item {
+                    width: parent.width - categoryRail.width - Theme.spacingM
+                    height: pages.implicitHeight
+                    implicitHeight: pages.implicitHeight
+
+                    Column {
+                        id: pages
+                        width: parent.width
+
+                        StyledText {
+                            width: parent.width
+                            visible: settingsView.filtering && !settingsView.hasResults
+                            text: "No settings match \"" + settingsView.query + "\"."
+                            font.pixelSize: Theme.fontSizeSmall
+                            color: Theme.surfaceVariantText
+                            wrapMode: Text.WordWrap
+                        }
+
+                        GeneralSettingsPage {
+                            view: settingsView
+                            category: "general"
+                            settings: root
+                        }
+                        EffectsSettingsPage {
+                            view: settingsView
+                            category: "effects"
+                            settings: root
+                        }
                     }
-                }
-            }
-
-            Rectangle {
-                width: parent.width
-                height: 1
-                color: Theme.outlineMedium
-                opacity: 0.4
-            }
-
-            Flow {
-                width: parent.width
-                spacing: Theme.spacingS
-
-                Repeater {
-                    model: root.filteredEffects()
-
-                    delegate: DCommon.DButton {
-                        required property var modelData
-                        readonly property bool active: root.selectedEffects.indexOf(modelData.value) !== -1
-                        text: modelData.label
-                        iconName: active ? "check" : ""
-                        variant: active ? "filled" : "tonal"
-                        onClicked: root.toggleEffect(modelData.value)
-                    }
-                }
-            }
-
-            Flow {
-                width: parent.width
-                spacing: Theme.spacingS
-
-                DCommon.DButton {
-                    text: "Select Tab"
-                    iconName: "done_all"
-                    variant: "tonal"
-                    onClicked: root.selectCurrentTab()
-                }
-
-                DCommon.DButton {
-                    text: "Clear Tab"
-                    iconName: "remove_done"
-                    variant: "tonal"
-                    onClicked: root.clearCurrentTab()
-                }
-
-                DCommon.DButton {
-                    text: "Studio Pack (5)"
-                    iconName: "auto_awesome"
-                    variant: "tonal"
-                    onClicked: root.saveSelectedEffects(root.studioEffectIds())
-                }
-
-                DCommon.DButton {
-                    text: "All (" + root.effectCatalog.length + ")"
-                    iconName: "select_all"
-                    variant: "tonal"
-                    onClicked: root.saveSelectedEffects(root.validEffectIds())
-                }
-
-                DCommon.DButton {
-                    text: "Preview Transition"
-                    iconName: "play_arrow"
-                    enabled: root.activeCurrentFile !== ""
-                    onClicked: root.saveValue("previewNonce", Date.now())
                 }
             }
         }
-    }
 
-    SelectionSetting {
-        settingKey: "renderLayer"
-        label: "Layer Placement"
-        description: "Control where the transition is rendered relative to desktop widgets and windows."
-        defaultValue: "background"
-        options: [
-            { label: "Background (Behind Desktop Widgets)", value: "background" },
-            { label: "Desktop Surface (Above Desktop Widgets)", value: "bottom" },
-            { label: "Fullscreen Overlay (Above All Windows)", value: "overlay" }
-        ]
-    }
+        Shortcut {
+            sequence: "Ctrl+F"
+            enabled: settingsShell.visible
+            onActivated: searchField.focusField()
+        }
 
-    ToggleSetting {
-        visible: CompositorService.isNiri
-        settingKey: "blurOnOverview"
-        label: "Follow DMS Overview Blur"
-        description: "Blurs active transitions during Niri Overview when DMS 'Blur on overview' is enabled."
-        defaultValue: true
+        Keys.onPressed: event => {
+            if (event.key === Qt.Key_Escape && settingsView.filtering) {
+                settingsView.clearQuery();
+                event.accepted = true;
+            } else if (event.text === "/"
+                       && !(event.modifiers & (Qt.ControlModifier | Qt.AltModifier))) {
+                searchField.focusField();
+                event.accepted = true;
+            }
+        }
     }
-
-    StyledText {
-        visible: CompositorService.isNiri
-        width: parent.width
-        text: "Niri Overview backdrop uses a layer-rule for namespace \"^dms:wallpaper-transition$\" with place-within-backdrop true in ~/.config/niri/config.kdl. When Wallpaper Engine is enabled on Background, transitions use \"dms:wallpaper-transition-stage\" above the backdrop so skwd-paper scenes preload underneath without covering desktop widgets."
-        font.pixelSize: Theme.fontSizeSmall
-        color: Theme.surfaceVariantText
-        wrapMode: Text.WordWrap
-    }
-
-    ToggleSetting {
-        id: studioPresetSetting
-        visible: root.hasAnyStudio()
-        settingKey: "useStudioPresetDuration"
-        label: "Use Studio Preset Timing"
-        description: "Uses each Studio transition's designed duration (3.0s - 3.9s). Turn off to override with Transition Duration."
-        defaultValue: true
-    }
-
-    SliderSetting {
-        visible: root.hasNonDrawing() && (!root.hasAnyStudio() || !studioPresetSetting.value || root.hasStandardOrClassic())
-        settingKey: "durationMs"
-        label: "Transition Duration"
-        description: "Animation length in milliseconds for Standard/Classic effects (and Studio effects when preset timing is off)."
-        defaultValue: 1500
-        minimum: 500
-        maximum: 6000
-        unit: "ms"
-        leftIcon: "timer"
-    }
-
-    SelectionSetting {
-        settingKey: "idleOverlayMode"
-        label: "Idle Overlay Surface"
-        description: "Unmapping the transition overlay while idle avoids an extra full-screen RGBA layer composited over animated wallpapers."
-        defaultValue: "unmap-on-animated"
-        options: [
-            { label: "Unmap on Animated Wallpapers (Recommended)", value: "unmap-on-animated" },
-            { label: "Always Unmap When Idle", value: "always-unmap" },
-            { label: "Keep Mapped (Zero External Flash)", value: "mapped" }
-        ]
-    }
-
-    SelectionSetting {
-        settingKey: "shaderQuality"
-        label: "Shader Quality"
-        description: "Balanced uses fast analytic studio lighting (60 FPS on integrated GPU); High enables full 3D environment map sampling."
-        defaultValue: "balanced"
-        options: [
-            { label: "Balanced (Recommended)", value: "balanced" },
-            { label: "High (Full PMREM Lighting)", value: "high" },
-            { label: "Fast (Max Compatibility)", value: "fast" }
-        ]
-    }
-
-    SelectionSetting {
-        settingKey: "renderScale"
-        label: "Transition Render Scale"
-        description: "Lower scales render transitions at reduced resolution and upscale smoothly for higher FPS on integrated graphics."
-        defaultValue: "1.0"
-        options: [
-            { label: "100% Native", value: "1.0" },
-            { label: "75% Balanced", value: "0.75" },
-            { label: "50% Performance", value: "0.5" }
-        ]
-    }
-
-    SelectionSetting {
-        id: studioColorModeSetting
-        visible: root.hasAnyStudio()
-        settingKey: "studioColorMode"
-        label: "Studio Color Palette"
-        description: "Keep original Skwd colors, follow your active DMS/Matugen theme, or customize per transition below."
-        defaultValue: "original"
-        options: [
-            { label: "Original (Skwd Defaults)", value: "original" },
-            { label: "Auto (DMS Theme)", value: "theme" },
-            { label: "Custom Colors", value: "custom" }
-        ]
-    }
-
     CollapsibleSection {
         id: powerProfilesSection
         title: "Power & Performance Profiles"
@@ -2358,7 +2226,6 @@ PluginSettings {
             }
         }
     }
-
     component CollapsibleSection: Rectangle {
         id: sectionRoot
         required property string title
@@ -2459,384 +2326,6 @@ PluginSettings {
             spacing: Theme.spacingM
         }
     }
-
-    CollapsibleSection {
-        visible: root.hasEffect("photo-cutout")
-        title: "Photo Cutout (Studio)"
-        subtitle: "Scallop lobes, monochrome phase & cutout colors"
-        iconName: "content_cut"
-
-        SliderSetting {
-            settingKey: "cutoutLobes"
-            label: "Scallop Lobes"
-            description: "Number of lobes around the cutout silhouette."
-            defaultValue: 12
-            minimum: 4
-            maximum: 20
-            unit: "lobes"
-            leftIcon: "flare"
-        }
-
-        ToggleSetting {
-            settingKey: "cutoutMonochrome"
-            label: "Monochrome Phase"
-            description: "Passes the cutout through a high-contrast monochrome stage before revealing color."
-            defaultValue: true
-        }
-
-        StyledText {
-            visible: studioColorModeSetting.value !== "custom"
-            width: parent.width
-            text: "Set 'Studio Color Palette' above to Custom Colors to edit Photo Cutout colors."
-            font.pixelSize: Theme.fontSizeSmall
-            color: Theme.surfaceVariantText
-            wrapMode: Text.WordWrap
-        }
-
-        ColorSetting {
-            visible: studioColorModeSetting.value === "custom"
-            settingKey: "cutoutBgColor"
-            label: "Backdrop Color"
-            description: "Paper frame shown behind the scalloped cutout."
-            defaultValue: "#f1ebd8"
-        }
-
-        ColorSetting {
-            visible: studioColorModeSetting.value === "custom"
-            settingKey: "cutoutAccent1Color"
-            label: "Right Panel Color"
-            description: "First accent stripe sliding in from the right."
-            defaultValue: "#b9c8ff"
-        }
-
-        ColorSetting {
-            visible: studioColorModeSetting.value === "custom"
-            settingKey: "cutoutAccent2Color"
-            label: "Bottom Panel Color"
-            description: "Second accent stripe rising from the bottom."
-            defaultValue: "#ff542e"
-        }
-    }
-
-    CollapsibleSection {
-        visible: root.hasEffect("slat-turn")
-        title: "Spinning Slats 3D (Studio)"
-        subtitle: "Slat count & 3D edge/backdrop colors"
-        iconName: "view_column"
-
-        SliderSetting {
-            settingKey: "slatCount"
-            label: "Slat Count"
-            description: "Number of rotating 3D vertical slats across the screen."
-            defaultValue: 12
-            minimum: 4
-            maximum: 32
-            unit: "slats"
-            leftIcon: "view_column"
-        }
-
-        StyledText {
-            visible: studioColorModeSetting.value !== "custom"
-            width: parent.width
-            text: "Set 'Studio Color Palette' above to Custom Colors to edit Spinning Slats colors."
-            font.pixelSize: Theme.fontSizeSmall
-            color: Theme.surfaceVariantText
-            wrapMode: Text.WordWrap
-        }
-
-        ColorSetting {
-            visible: studioColorModeSetting.value === "custom"
-            settingKey: "slatBgColor"
-            label: "Studio Backdrop Color"
-            description: "Background color visible behind rotating 3D slats."
-            defaultValue: "#e9e5dd"
-        }
-
-        ColorSetting {
-            visible: studioColorModeSetting.value === "custom"
-            settingKey: "slatEdgeColor"
-            label: "Slat Edge Material Color"
-            description: "Color of the lit 3D sides while slats rotate."
-            defaultValue: "#e9e4d8"
-        }
-    }
-
-    CollapsibleSection {
-        visible: root.hasEffect("crop-relay")
-        title: "Crop Relay (Studio)"
-        subtitle: "Sliding band zoom & seam divider color"
-        iconName: "crop"
-
-        SliderSetting {
-            settingKey: "relayZoom"
-            label: "Sliding Band Zoom"
-            description: "Magnification of the horizontal crop relay window."
-            defaultValue: 122
-            minimum: 100
-            maximum: 150
-            unit: "%"
-            leftIcon: "zoom_in"
-        }
-
-        StyledText {
-            visible: studioColorModeSetting.value !== "custom"
-            width: parent.width
-            text: "Set 'Studio Color Palette' above to Custom Colors to edit Seam Color."
-            font.pixelSize: Theme.fontSizeSmall
-            color: Theme.surfaceVariantText
-            wrapMode: Text.WordWrap
-        }
-
-        ColorSetting {
-            visible: studioColorModeSetting.value === "custom"
-            settingKey: "relaySeamColor"
-            label: "Divider Seam Color"
-            description: "Color of the thin vertical split line."
-            defaultValue: "#f1ebd8"
-        }
-    }
-
-    CollapsibleSection {
-        visible: root.hasEffect("sunlit-arcade")
-        title: "Sunlit Arcade 3D (Studio)"
-        subtitle: "3D architectural palette (sky, floor, columns & stone)"
-        iconName: "account_balance"
-
-        StyledText {
-            visible: studioColorModeSetting.value !== "custom"
-            width: parent.width
-            text: "Set 'Studio Color Palette' above to Custom Colors to override arcade colors (Auto follows your DMS Theme)."
-            font.pixelSize: Theme.fontSizeSmall
-            color: Theme.surfaceVariantText
-            wrapMode: Text.WordWrap
-        }
-
-        ColorSetting {
-            visible: studioColorModeSetting.value === "custom"
-            settingKey: "arcadeBgColor"
-            label: "Sky / Backdrop Color"
-            description: "Ambient background behind the arcade."
-            defaultValue: "#0c1015"
-        }
-
-        ColorSetting {
-            visible: studioColorModeSetting.value === "custom"
-            settingKey: "arcadeFloorColor"
-            label: "Floor Color"
-            description: "Reflective floor plane pigment."
-            defaultValue: "#1f252c"
-        }
-
-        ColorSetting {
-            visible: studioColorModeSetting.value === "custom"
-            settingKey: "arcadeColumnColor"
-            label: "Columns & Cornice Color"
-            description: "Primary architectural column surfaces."
-            defaultValue: "#b5bfcb"
-        }
-
-        ColorSetting {
-            visible: studioColorModeSetting.value === "custom"
-            settingKey: "arcadeStoneColor"
-            label: "Capitals & Dentils Color"
-            description: "Trim bases, capitals, and dentil details."
-            defaultValue: "#46494e"
-        }
-    }
-
-    CollapsibleSection {
-        visible: root.hasEffect("paper-heart")
-        title: "Framed Paper Heart (Studio)"
-        subtitle: "Heart fill, paper border, ink frame & background wash"
-        iconName: "favorite"
-
-        StyledText {
-            visible: studioColorModeSetting.value !== "custom"
-            width: parent.width
-            text: "Set 'Studio Color Palette' above to Custom Colors to edit Paper Heart colors."
-            font.pixelSize: Theme.fontSizeSmall
-            color: Theme.surfaceVariantText
-            wrapMode: Text.WordWrap
-        }
-
-        ColorSetting {
-            visible: studioColorModeSetting.value === "custom"
-            settingKey: "heartFillColor"
-            label: "Heart Fill Color"
-            description: "Initial cutout color before the new wallpaper prints inside."
-            defaultValue: "#e94b42"
-        }
-
-        ColorSetting {
-            visible: studioColorModeSetting.value === "custom"
-            settingKey: "heartBorderColor"
-            label: "Paper Border Color"
-            description: "Accent border while the heart rises as paper."
-            defaultValue: "#ffbeb3"
-        }
-
-        ColorSetting {
-            visible: studioColorModeSetting.value === "custom"
-            settingKey: "heartFrameColor"
-            label: "Print Frame Color"
-            description: "Matting outline shown when the photo prints into the heart."
-            defaultValue: "#f1ebd8"
-        }
-
-        ColorSetting {
-            visible: studioColorModeSetting.value === "custom"
-            settingKey: "heartWashColor"
-            label: "Backdrop Wash Color"
-            description: "Tint overlaid onto the outgoing wallpaper."
-            defaultValue: "#1b1824"
-        }
-    }
-
-    CollapsibleSection {
-        visible: root.hasColorStandard()
-        title: "Standard Transitions Style"
-        subtitle: "Tint / fade color for Ink Splash, Inkwell Drop, Circle Crop, Puzzle Flip & Fade Color"
-        iconName: "palette"
-
-        SelectionSetting {
-            id: standardColorModeSetting
-            settingKey: "standardColorMode"
-            label: "Standard Tint Mode"
-            description: "Use original shader defaults, adapt to your DMS Theme, or pick a custom tint color."
-            defaultValue: "original"
-            options: [
-                { label: "Original (Defaults)", value: "original" },
-                { label: "Auto (DMS Theme)", value: "theme" },
-                { label: "Custom Color", value: "custom" }
-            ]
-        }
-
-        ColorSetting {
-            visible: standardColorModeSetting.value === "custom"
-            settingKey: "standardTintColor"
-            label: "Tint / Backdrop Color"
-            description: "Used for Fade Color, Circle Crop backdrop, Puzzle Flip divider, and Ink accent."
-            defaultValue: "#000000"
-        }
-    }
-
-    CollapsibleSection {
-        visible: root.hasAnySandSelected()
-        title: "Sand 3D"
-        subtitle: "Particle grain density for all 9 Sand 3D transitions"
-        iconName: "grain"
-
-        SelectionSetting {
-            settingKey: "sandDensity"
-            label: "Particle Density"
-            description: "Higher density renders finer sand grains using more GPU particle layers."
-            defaultValue: "medium"
-            options: [
-                { label: "Low (28k)", value: "low" },
-                { label: "Medium (63k)", value: "medium" },
-                { label: "High (112k)", value: "high" }
-            ]
-        }
-    }
-
-    CollapsibleSection {
-        visible: root.hasEffect("cosmic-vortex")
-        title: "Cosmic Vortex"
-        subtitle: "Gravitational twist, chromatic split & nebula glow colors"
-        iconName: "cyclone"
-
-        SliderSetting {
-            settingKey: "vortexTwist"
-            label: "Twist Strength"
-            description: "Angular swirl intensity around the singularity."
-            defaultValue: 8
-            minimum: 2
-            maximum: 16
-            unit: "x"
-            leftIcon: "cyclone"
-        }
-
-        SliderSetting {
-            settingKey: "vortexChromatic"
-            label: "Chromatic Dispersion"
-            description: "RGB prismatic split around the shockwave."
-            defaultValue: 100
-            minimum: 0
-            maximum: 200
-            unit: "%"
-            leftIcon: "lens_blur"
-        }
-
-        SelectionSetting {
-            id: vortexColorModeSetting
-            settingKey: "vortexColorMode"
-            label: "Glow Color Mode"
-            description: "Palette used for the accretion ring and cosmic shockwave."
-            defaultValue: "original"
-            options: [
-                { label: "Original (Violet -> Cyan)", value: "original" },
-                { label: "Auto (DMS Theme)", value: "theme" },
-                { label: "Custom Colors", value: "custom" }
-            ]
-        }
-
-        ColorSetting {
-            visible: vortexColorModeSetting.value === "custom"
-            settingKey: "vortexGlowPrimary"
-            label: "Primary Glow Color"
-            description: "Initial accretion ring color."
-            defaultValue: "#8c33ff"
-        }
-
-        ColorSetting {
-            visible: vortexColorModeSetting.value === "custom"
-            settingKey: "vortexGlowSecondary"
-            label: "Secondary Glow Color"
-            description: "Final shockwave tint as the horizon expands."
-            defaultValue: "#1ad9ff"
-        }
-    }
-
-    CollapsibleSection {
-        visible: root.hasEffect("glitch")
-        title: "Digital Glitch"
-        subtitle: "Slice displacement, chromatic split & scanline density"
-        iconName: "bolt"
-
-        SliderSetting {
-            settingKey: "glitchScale"
-            label: "Glitch Displacement"
-            description: "Horizontal slice jitter magnitude."
-            defaultValue: 100
-            minimum: 25
-            maximum: 200
-            unit: "%"
-            leftIcon: "graphic_eq"
-        }
-
-        SliderSetting {
-            settingKey: "glitchChromatic"
-            label: "Chromatic Aberration"
-            description: "RGB horizontal channel separation."
-            defaultValue: 100
-            minimum: 0
-            maximum: 200
-            unit: "%"
-            leftIcon: "tune"
-        }
-
-        SliderSetting {
-            settingKey: "glitchRows"
-            label: "Scanline Slice Bands"
-            description: "Number of horizontal glitch bands across the screen."
-            defaultValue: 36
-            minimum: 12
-            maximum: 72
-            unit: "rows"
-            leftIcon: "view_stream"
-        }
-    }
-
     CollapsibleSection {
         visible: root.hasEffect("drawing") || autoProcessSetting.value
         title: "Drawing Reveal & AI Engine"
@@ -3370,7 +2859,6 @@ PluginSettings {
             }
         }
     }
-
     component CopyableCommandRow: Rectangle {
         id: cmdRow
 
@@ -3514,7 +3002,6 @@ PluginSettings {
             }
         }
     }
-
     CollapsibleSection {
         title: "Wallpaper Downloader"
         subtitle: "Browse and download images & MP4 videos (Wallhaven, Bing, Unsplash, Pexels, Pixabay)"
@@ -3634,7 +3121,6 @@ PluginSettings {
             defaultValue: ""
         }
     }
-
     CollapsibleSection {
         id: videoOptSection
         title: "Video Optimization"
@@ -3984,7 +3470,6 @@ PluginSettings {
             }
         }
     }
-
     CollapsibleSection {
         id: sceneOptSection
         title: "Scene Optimization"
@@ -4512,7 +3997,6 @@ PluginSettings {
             }
         }
     }
-
     CollapsibleSection {
         title: "Wallpaper Engine (Optional)"
         subtitle: "Steam Workshop tab, official SteamCMD downloader & skwd-paper Scene playback"
