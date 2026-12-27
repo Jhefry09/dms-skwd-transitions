@@ -571,9 +571,76 @@ class DownloadTests(unittest.TestCase):
             wd._resolve_dest_dir("file://evil.example/share")
         with self.assertRaises(wd.DownloaderError):
             wd._resolve_dest_dir("file:///tmp/bad%00dir")
-        default_dir = Path("~/Pictures/Wallpapers").expanduser().resolve()
-        self.assertEqual(wd._resolve_dest_dir(""), default_dir)
-        self.assertEqual(wd._resolve_dest_dir("file://"), default_dir)
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "home"
+            fake_home.mkdir()
+            missing_dirs = fake_home / ".config" / "user-dirs.dirs"
+            default_dir = (fake_home / "Pictures" / "Wallpapers").resolve()
+            self.assertEqual(
+                wd._resolve_dest_dir("", env={}, user_dirs_path=missing_dirs, home_dir=fake_home),
+                default_dir,
+            )
+            self.assertEqual(
+                wd._resolve_dest_dir("file://", env={}, user_dirs_path=missing_dirs, home_dir=fake_home),
+                default_dir,
+            )
+
+    def test_resolve_dest_dir_respects_xdg_pictures_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "home"
+            cfg_dir = fake_home / ".config"
+            cfg_dir.mkdir(parents=True)
+            user_dirs = cfg_dir / "user-dirs.dirs"
+            user_dirs.write_text(
+                '# comment\nXDG_PICTURES_DIR="$HOME/Imágenes"\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                wd._resolve_dest_dir("", env={}, user_dirs_path=user_dirs, home_dir=fake_home),
+                (fake_home / "Imágenes" / "Wallpapers").resolve(),
+            )
+            # Explicit env var wins over user-dirs.dirs.
+            self.assertEqual(
+                wd._resolve_dest_dir(
+                    "",
+                    env={"XDG_PICTURES_DIR": str(fake_home / "Fotos")},
+                    user_dirs_path=user_dirs,
+                    home_dir=fake_home,
+                ),
+                (fake_home / "Fotos" / "Wallpapers").resolve(),
+            )
+            # Disabled XDG dir pointing directly at $HOME falls back to ~/Pictures/Wallpapers.
+            user_dirs.write_text('XDG_PICTURES_DIR="$HOME"\n', encoding="utf-8")
+            self.assertEqual(
+                wd._resolve_dest_dir("", env={}, user_dirs_path=user_dirs, home_dir=fake_home),
+                (fake_home / "Pictures" / "Wallpapers").resolve(),
+            )
+
+    def test_steam_roots_include_snap_and_xdg_data_home(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "home"
+            custom_xdg = Path(tmp) / "xdg_data"
+            roots = wd._default_steam_roots(fake_home, env={"XDG_DATA_HOME": str(custom_xdg)})
+            self.assertIn(custom_xdg / "Steam", roots)
+            self.assertIn(fake_home / "snap" / "steam" / "common" / ".local" / "share" / "Steam", roots)
+            vdfs = wd._default_steam_vdf_paths(fake_home, env={"XDG_DATA_HOME": str(custom_xdg)})
+            self.assertIn(custom_xdg / "Steam" / "steamapps" / "libraryfolders.vdf", vdfs)
+            self.assertIn(
+                fake_home / "snap" / "steam" / "common" / ".local" / "share" / "Steam" / "steamapps" / "libraryfolders.vdf",
+                vdfs,
+            )
+
+    def test_find_terminal_command_ptyxis_and_xfce(self) -> None:
+        def make_which(target: str):
+            return lambda name: f"/usr/bin/{name}" if name == target else None
+
+        name, argv = wd._find_terminal_command("/usr/bin/steamcmd", "alice", which=make_which("ptyxis"))
+        self.assertEqual(name, "ptyxis")
+        self.assertEqual(argv, ["/usr/bin/ptyxis", "--", "/usr/bin/steamcmd", "+login", "alice", "+quit"])
+
+        name, argv = wd._find_terminal_command("/usr/bin/steamcmd", "alice", which=make_which("xfce4-terminal"))
+        self.assertEqual(name, "xfce4-terminal")
+        self.assertEqual(argv, ["/usr/bin/xfce4-terminal", "-x", "/usr/bin/steamcmd", "+login", "alice", "+quit"])
 
     def test_magic_bytes_detection(self) -> None:
         self.assertEqual(wd.detect_media_extension(b"\xff\xd8\xff\xe0" + b"\x00" * 16, "image"), "jpg")
@@ -4425,35 +4492,206 @@ class CodeRabbitAuditFixesTests(unittest.TestCase):
             self.assertTrue(reset_res["reset"])
             self.assertEqual(wd.load_we_scene_opt(data_dir), {})
 
+    def _make_fake_drm_card(
+        self,
+        root: Path,
+        card_name: str,
+        *,
+        vendor_id: str,
+        driver: str,
+        boot_vga: bool = False,
+        on_root_bus: bool = True,
+    ) -> None:
+        if on_root_bus:
+            real_dev = root / "devices" / "pci0000:00" / f"0000:00:0{card_name[-1]}.0"
+        else:
+            real_dev = root / "devices" / "pci0000:00" / "0000:00:01.0" / f"0000:0{card_name[-1]}:00.0"
+        real_dev.mkdir(parents=True, exist_ok=True)
+        (real_dev / "vendor").write_text(f"{vendor_id}\n", encoding="utf-8")
+        (real_dev / "boot_vga").write_text("1\n" if boot_vga else "0\n", encoding="utf-8")
+        drv_dir = root / "drivers" / driver
+        drv_dir.mkdir(parents=True, exist_ok=True)
+        (real_dev / "driver").symlink_to(drv_dir)
+        drm_dir = root / "drm"
+        drm_dir.mkdir(parents=True, exist_ok=True)
+        card_dir = drm_dir / card_name
+        card_dir.mkdir(parents=True, exist_ok=True)
+        (card_dir / "device").symlink_to(real_dev)
+
     def test_build_skwd_paper_env_modes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            icd_dir = Path(tmp)
+            root = Path(tmp)
+            icd_dir = root / "icd.d"
+            dri_dir = root / "dri"
+            icd_dir.mkdir()
+            dri_dir.mkdir()
             intel_icd = icd_dir / "intel_icd.x86_64.json"
-            intel_icd.write_text("{}", encoding="utf-8")
-            base = {"PATH": "/usr/bin", "LIBVA_DRIVER_NAME": "nvidia"}
+            intel_hasvk_icd = icd_dir / "intel_hasvk_icd.x86_64.json"
+            nvidia_icd = icd_dir / "nvidia_icd.x86_64.json"
+            radeon_icd = icd_dir / "radeon_icd.x86_64.json"
+            lvp_icd = icd_dir / "lvp_icd.x86_64.json"
+            for f in (intel_icd, intel_hasvk_icd, nvidia_icd, radeon_icd, lvp_icd):
+                f.write_text("{}", encoding="utf-8")
+            (dri_dir / "iHD_drv_video.so").write_text("", encoding="utf-8")
+            (dri_dir / "radeonsi_drv_video.so").write_text("", encoding="utf-8")
 
+            # 1) Hybrid Intel iGPU + NVIDIA dGPU
+            self._make_fake_drm_card(root / "h_intel_nv", "card0", vendor_id="0x10de", driver="nvidia", on_root_bus=False)
+            self._make_fake_drm_card(root / "h_intel_nv", "card1", vendor_id="0x8086", driver="i915", boot_vga=True, on_root_bus=True)
+            base = {"PATH": "/usr/bin", "LIBVA_DRIVER_NAME": "nvidia"}
             env_igpu, fp_igpu = wd.build_skwd_paper_env(
                 {"low_vram": True, "gpu_preference": "auto-igpu"},
                 base_env=base,
                 icd_dir=icd_dir,
+                drm_root=root / "h_intel_nv" / "drm",
+                dri_dirs=(dri_dir,),
+                arch="x86_64",
             )
             self.assertEqual(env_igpu["SKWD_PAPER_SCENE_MSAA"], "0")
             self.assertEqual(env_igpu["SKWD_PAPER_TEX_MIPS"], "0")
-            self.assertEqual(env_igpu["VK_ICD_FILENAMES"], str(intel_icd))
-            self.assertEqual(env_igpu["VK_DRIVER_FILES"], str(intel_icd))
+            expected_intel = f"{intel_icd}:{intel_hasvk_icd}"
+            self.assertEqual(env_igpu["VK_ICD_FILENAMES"], expected_intel)
+            self.assertEqual(env_igpu["VK_DRIVER_FILES"], expected_intel)
             self.assertEqual(env_igpu["SKWD_VK_DEVICE"], "integrated")
             self.assertEqual(env_igpu["LIBVA_DRIVER_NAME"], "iHD")
 
+            # Intel Gen7-8 fallback to i965 when iHD is absent.
+            dri_legacy = root / "dri_legacy"
+            dri_legacy.mkdir()
+            (dri_legacy / "i965_drv_video.so").write_text("", encoding="utf-8")
+            env_legacy, _ = wd.build_skwd_paper_env(
+                {"low_vram": False, "gpu_preference": "auto-igpu"},
+                base_env=base,
+                icd_dir=icd_dir,
+                drm_root=root / "h_intel_nv" / "drm",
+                dri_dirs=(dri_legacy,),
+                arch="x86_64",
+            )
+            self.assertEqual(env_legacy["LIBVA_DRIVER_NAME"], "i965")
+
+            # Discrete mode clears ICD overrides and conflicting iHD on NVIDIA dGPU.
             env_disc, fp_disc = wd.build_skwd_paper_env(
                 {"low_vram": False, "gpu_preference": "discrete"},
-                base_env={"VK_ICD_FILENAMES": str(intel_icd), "SKWD_PAPER_SCENE_MSAA": "0"},
+                base_env={"VK_ICD_FILENAMES": str(intel_icd), "SKWD_PAPER_SCENE_MSAA": "0", "LIBVA_DRIVER_NAME": "iHD"},
                 icd_dir=icd_dir,
+                drm_root=root / "h_intel_nv" / "drm",
+                dri_dirs=(dri_dir,),
+                arch="x86_64",
             )
             self.assertNotIn("SKWD_PAPER_SCENE_MSAA", env_disc)
             self.assertNotIn("SKWD_PAPER_TEX_MIPS", env_disc)
             self.assertNotIn("VK_ICD_FILENAMES", env_disc)
+            self.assertNotIn("LIBVA_DRIVER_NAME", env_disc)
             self.assertEqual(env_disc["SKWD_VK_DEVICE"], "discrete")
             self.assertNotEqual(fp_igpu, fp_disc)
+
+            # System mode leaves ICDs and LIBVA untouched and removes SKWD_VK_DEVICE.
+            env_sys, _ = wd.build_skwd_paper_env(
+                {"low_vram": False, "gpu_preference": "system"},
+                base_env={"SKWD_VK_DEVICE": "integrated", "VK_ICD_FILENAMES": str(nvidia_icd), "LIBVA_DRIVER_NAME": "nvidia"},
+                icd_dir=icd_dir,
+                drm_root=root / "h_intel_nv" / "drm",
+                dri_dirs=(dri_dir,),
+                arch="x86_64",
+            )
+            self.assertNotIn("SKWD_VK_DEVICE", env_sys)
+            self.assertEqual(env_sys["VK_ICD_FILENAMES"], str(nvidia_icd))
+            self.assertEqual(env_sys["LIBVA_DRIVER_NAME"], "nvidia")
+
+            # 2) Hybrid AMD iGPU + NVIDIA dGPU (even with intel_icd.x86_64.json present!)
+            self._make_fake_drm_card(root / "h_amd_nv", "card0", vendor_id="0x1002", driver="amdgpu", boot_vga=True, on_root_bus=True)
+            self._make_fake_drm_card(root / "h_amd_nv", "card1", vendor_id="0x10de", driver="nvidia", on_root_bus=False)
+            env_amd_nv, _ = wd.build_skwd_paper_env(
+                {"low_vram": True, "gpu_preference": "auto-igpu"},
+                base_env=base,
+                icd_dir=icd_dir,
+                drm_root=root / "h_amd_nv" / "drm",
+                dri_dirs=(dri_dir,),
+                arch="x86_64",
+            )
+            self.assertEqual(env_amd_nv["VK_ICD_FILENAMES"], str(radeon_icd))
+            self.assertEqual(env_amd_nv["VK_DRIVER_FILES"], str(radeon_icd))
+            self.assertEqual(env_amd_nv["SKWD_VK_DEVICE"], "integrated")
+            self.assertEqual(env_amd_nv["LIBVA_DRIVER_NAME"], "radeonsi")
+
+            # 3) Single AMD desktop WITH intel_icd.x86_64.json on disk
+            self._make_fake_drm_card(root / "single_amd", "card0", vendor_id="0x1002", driver="amdgpu", boot_vga=True, on_root_bus=False)
+            env_s_amd, _ = wd.build_skwd_paper_env(
+                {"low_vram": False, "gpu_preference": "auto-igpu"},
+                base_env={"LIBVA_DRIVER_NAME": "nvidia"},
+                icd_dir=icd_dir,
+                drm_root=root / "single_amd" / "drm",
+                dri_dirs=(dri_dir,),
+                arch="x86_64",
+            )
+            self.assertNotIn("VK_ICD_FILENAMES", env_s_amd)
+            self.assertNotIn("SKWD_VK_DEVICE", env_s_amd)
+            self.assertEqual(env_s_amd["LIBVA_DRIVER_NAME"], "radeonsi")
+
+            # 4) Single NVIDIA desktop WITH intel_icd.x86_64.json on disk
+            self._make_fake_drm_card(root / "single_nv", "card0", vendor_id="0x10de", driver="nvidia", boot_vga=True, on_root_bus=False)
+            env_s_nv, _ = wd.build_skwd_paper_env(
+                {"low_vram": False, "gpu_preference": "auto-igpu"},
+                base_env={"LIBVA_DRIVER_NAME": "iHD"},
+                icd_dir=icd_dir,
+                drm_root=root / "single_nv" / "drm",
+                dri_dirs=(dri_dir,),
+                arch="x86_64",
+            )
+            self.assertNotIn("VK_ICD_FILENAMES", env_s_nv)
+            self.assertNotIn("SKWD_VK_DEVICE", env_s_nv)
+            self.assertNotIn("LIBVA_DRIVER_NAME", env_s_nv)
+
+            # 5) Hybrid Intel iGPU + AMD dGPU
+            self._make_fake_drm_card(root / "h_intel_amd", "card0", vendor_id="0x8086", driver="xe", boot_vga=True, on_root_bus=True)
+            self._make_fake_drm_card(root / "h_intel_amd", "card1", vendor_id="0x1002", driver="amdgpu", on_root_bus=False)
+            gpus_ia = wd.discover_system_gpus(drm_root=root / "h_intel_amd" / "drm")
+            self.assertEqual([(g["vendor"], g["role"]) for g in gpus_ia], [("intel", "integrated"), ("amd", "discrete")])
+            env_ia, _ = wd.build_skwd_paper_env(
+                {"low_vram": False, "gpu_preference": "auto-igpu"},
+                base_env={},
+                icd_dir=icd_dir,
+                drm_root=root / "h_intel_amd" / "drm",
+                dri_dirs=(dri_dir,),
+                arch="x86_64",
+            )
+            self.assertEqual(env_ia["VK_ICD_FILENAMES"], expected_intel)
+            self.assertEqual(env_ia["SKWD_VK_DEVICE"], "integrated")
+
+            # 6) Dual-AMD hybrid
+            self._make_fake_drm_card(root / "h_dual_amd", "card0", vendor_id="0x1002", driver="amdgpu", boot_vga=False, on_root_bus=False)
+            self._make_fake_drm_card(root / "h_dual_amd", "card1", vendor_id="0x1002", driver="amdgpu", boot_vga=True, on_root_bus=True)
+            gpus_aa = wd.discover_system_gpus(drm_root=root / "h_dual_amd" / "drm")
+            self.assertEqual([(g["card"], g["role"]) for g in gpus_aa], [("card0", "discrete"), ("card1", "integrated")])
+
+            # 7) aarch64 / NixOS ICD directory filtering
+            nix_icd = root / "nixos_icd"
+            nix_icd.mkdir()
+            arm_pan = nix_icd / "panfrost_icd.aarch64.json"
+            x86_pan = nix_icd / "panfrost_icd.x86_64.json"
+            i686_pan = nix_icd / "panfrost_icd.i686.json"
+            for f in (arm_pan, x86_pan, i686_pan):
+                f.write_text("{}", encoding="utf-8")
+            icds_arm = wd.discover_vulkan_icds_for_vendors(["panfrost"], icd_dirs=(nix_icd,), arch="aarch64")
+            self.assertEqual(icds_arm, [str(arm_pan)])
+
+            # 8) describe_gpu_selection & handle_we_scene_opt_list include gpu_info
+            desc = wd.describe_gpu_selection(
+                "auto-igpu",
+                drm_root=root / "h_amd_nv" / "drm",
+                icd_dir=icd_dir,
+                dri_dirs=(dri_dir,),
+                arch="x86_64",
+            )
+            self.assertTrue(desc["is_hybrid"])
+            self.assertIn("AMD (integrated)", desc["summary"])
+            self.assertIn("NVIDIA (discrete)", desc["summary"])
+            self.assertIn("VAAPI: radeonsi", desc["effective_mode"])
+
+            res_list = wd.handle_we_scene_opt_list({"gpu_preference": "system"}, data_dir=root / "data")
+            self.assertIn("gpu_info", res_list)
+            self.assertIn("summary", res_list["gpu_info"])
+            self.assertIn("effective_mode", res_list["gpu_info"])
 
     def test_we_control_reapply_active_merges_dual_monitor_scene_policies(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -4491,19 +4729,31 @@ class CodeRabbitAuditFixesTests(unittest.TestCase):
                             captured_env.update(kwargs["env"])
                     return _FakeCompletedProcess(0)
 
-                res = wd.handle_we_control(
-                    {
-                        "command": "reapply_active",
-                        "workshop_dir": str(ws_dir),
-                        "scene_opt": {"max_dimension": 1920, "fps": 30, "effect_preset": "balanced", "idle_seconds": 60},
-                        "daemon_env": {"low_vram": True, "gpu_preference": "auto-igpu"},
-                    },
-                    data_dir=data_dir,
-                    which=lambda n: "/usr/bin/skwd-paper-v2" if n == "skwd-paper-v2" else None,
-                    run_cmd=fake_run,
-                    socket_path=str(sock_path),
-                    assets_dir="/tmp/assets",
-                )
+                with mock.patch.object(
+                    wd,
+                    "build_skwd_paper_env",
+                    return_value=(
+                        {
+                            "SKWD_PAPER_SCENE_MSAA": "0",
+                            "SKWD_PAPER_TEX_MIPS": "0",
+                            "LIBVA_DRIVER_NAME": "iHD",
+                        },
+                        "fake-igpu-lowvram",
+                    ),
+                ):
+                    res = wd.handle_we_control(
+                        {
+                            "command": "reapply_active",
+                            "workshop_dir": str(ws_dir),
+                            "scene_opt": {"max_dimension": 1920, "fps": 30, "effect_preset": "balanced", "idle_seconds": 60},
+                            "daemon_env": {"low_vram": True, "gpu_preference": "auto-igpu"},
+                        },
+                        data_dir=data_dir,
+                        which=lambda n: "/usr/bin/skwd-paper-v2" if n == "skwd-paper-v2" else None,
+                        run_cmd=fake_run,
+                        socket_path=str(sock_path),
+                        assets_dir="/tmp/assets",
+                    )
                 self.assertTrue(res["reapplied"])
                 self.assertTrue(res["daemon_restarted"])
                 self.assertTrue(captured_manifest["replace_all"])
@@ -4615,27 +4865,39 @@ class CodeRabbitAuditFixesTests(unittest.TestCase):
                             return _FakeCompletedProcess(1, stderr="changing renderer policy requires replace_all")
                     return _FakeCompletedProcess(0)
 
-                res = wd.handle_we_control(
-                    {
-                        "command": "apply_video",
-                        "output": "eDP-1",
-                        "video_id": bridge["video_id"],
-                        "workshop_dir": str(ws_dir),
-                        "layer": "background",
-                        "mute": True,
-                        "max_fps": 30,
-                        "idle_seconds": 60,
-                        "overview_live_blur": False,
-                        "surface_namespace": "skwd-paper",
-                        "surface_blur": 24,
-                        "daemon_env": {"low_vram": True, "gpu_preference": "auto-igpu"},
-                    },
-                    data_dir=data_dir,
-                    which=lambda n: "/usr/bin/skwd-paper-v2" if n == "skwd-paper-v2" else None,
-                    run_cmd=fake_run,
-                    socket_path=str(sock_path),
-                    assets_dir="/tmp/assets",
-                )
+                with mock.patch.object(
+                    wd,
+                    "build_skwd_paper_env",
+                    return_value=(
+                        {
+                            "SKWD_PAPER_SCENE_MSAA": "0",
+                            "SKWD_PAPER_TEX_MIPS": "0",
+                            "LIBVA_DRIVER_NAME": "iHD",
+                        },
+                        "fake-igpu-lowvram",
+                    ),
+                ):
+                    res = wd.handle_we_control(
+                        {
+                            "command": "apply_video",
+                            "output": "eDP-1",
+                            "video_id": bridge["video_id"],
+                            "workshop_dir": str(ws_dir),
+                            "layer": "background",
+                            "mute": True,
+                            "max_fps": 30,
+                            "idle_seconds": 60,
+                            "overview_live_blur": False,
+                            "surface_namespace": "skwd-paper",
+                            "surface_blur": 24,
+                            "daemon_env": {"low_vram": True, "gpu_preference": "auto-igpu"},
+                        },
+                        data_dir=data_dir,
+                        which=lambda n: "/usr/bin/skwd-paper-v2" if n == "skwd-paper-v2" else None,
+                        run_cmd=fake_run,
+                        socket_path=str(sock_path),
+                        assets_dir="/tmp/assets",
+                    )
                 self.assertTrue(res["applied"])
                 self.assertEqual(res["kind"], "video")
                 final_m = manifests[-1]
@@ -4688,6 +4950,207 @@ class CodeRabbitAuditFixesTests(unittest.TestCase):
                 ["alpine.jpg", "forest.png", "sunset.webp"],
             )
             self.assertEqual(len(res_rec["entries"]), 8)
+
+    def test_we_control_aborts_restart_when_status_fails_on_env_change(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "data"
+            ws_dir = root / "workshop"
+            scene_dir = ws_dir / "3354366708"
+            scene_dir.mkdir(parents=True)
+            (scene_dir / "project.json").write_text(
+                json.dumps({"title": "Scene", "type": "scene", "file": "scene.json"}),
+                encoding="utf-8",
+            )
+            video = root / "clip.mp4"
+            video.write_bytes(b"video")
+
+            def fake_ffmpeg(argv: list[str], **kwargs):
+                Path(argv[-1]).write_bytes(b"\xff\xd8\xff\xe0jpg")
+                return _FakeCompletedProcess(0)
+
+            bridge = wd.prepare_video_bridge(
+                str(video),
+                data_dir=data_dir,
+                which=lambda n: "/usr/bin/ffmpeg" if n == "ffmpeg" else None,
+                run_cmd=fake_ffmpeg,
+            )
+            sock_path = root / "paper.sock"
+            sock_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                sock_srv.bind(str(sock_path))
+                for cmd_name, extra in (
+                    ("apply", {"workshop_id": "3354366708", "workshop_dir": str(ws_dir)}),
+                    ("apply_video", {"video_id": bridge["video_id"], "workshop_dir": str(ws_dir)}),
+                ):
+                    wd._save_skwd_paper_env_fingerprint("old-fp", data_dir=data_dir)
+                    fail_calls: list[list[str]] = []
+
+                    def fake_fail_run(argv: list[str], **kwargs):
+                        fail_calls.append(argv)
+                        if len(argv) > 1 and argv[1] == "status":
+                            return _FakeCompletedProcess(1, stderr="timeout")
+                        return _FakeCompletedProcess(0)
+
+                    with mock.patch.object(
+                        wd,
+                        "build_skwd_paper_env",
+                        return_value=({"SKWD_PAPER_SCENE_MSAA": "0"}, "new-fp"),
+                    ):
+                        res = wd.handle_we_control(
+                            {
+                                "command": cmd_name,
+                                "output": "eDP-1",
+                                "daemon_env": {"low_vram": True, "gpu_preference": "auto-igpu"},
+                                **extra,
+                            },
+                            data_dir=data_dir,
+                            which=lambda n: "/usr/bin/skwd-paper-v2" if n == "skwd-paper-v2" else None,
+                            run_cmd=fake_fail_run,
+                            socket_path=str(sock_path),
+                            assets_dir="/tmp/assets",
+                        )
+                    self.assertEqual(res["type"], "error")
+                    self.assertEqual(res["code"], "skwd_paper_status_failed")
+                    self.assertFalse(any(len(c) > 1 and c[1] in ("stop", "apply") for c in fail_calls))
+
+                    empty_calls: list[list[str]] = []
+
+                    def fake_empty_run(argv: list[str], **kwargs):
+                        empty_calls.append(argv)
+                        if len(argv) > 1 and argv[1] == "status":
+                            return _FakeCompletedProcess(0, stdout=json.dumps({"result": {"assignments": []}}))
+                        return _FakeCompletedProcess(0)
+
+                    with mock.patch.object(
+                        wd,
+                        "build_skwd_paper_env",
+                        return_value=({"SKWD_PAPER_SCENE_MSAA": "0"}, "new-fp"),
+                    ):
+                        res_ok = wd.handle_we_control(
+                            {
+                                "command": cmd_name,
+                                "output": "eDP-1",
+                                "daemon_env": {"low_vram": True, "gpu_preference": "auto-igpu"},
+                                **extra,
+                            },
+                            data_dir=data_dir,
+                            which=lambda n: "/usr/bin/skwd-paper-v2" if n == "skwd-paper-v2" else None,
+                            run_cmd=fake_empty_run,
+                            socket_path=str(sock_path),
+                            assets_dir="/tmp/assets",
+                        )
+                    self.assertEqual(res_ok["type"], "done")
+                    self.assertTrue(res_ok["daemon_restarted"])
+                    self.assertTrue(any(len(c) > 1 and c[1] == "stop" for c in empty_calls))
+                    self.assertTrue(any(len(c) > 1 and c[1] == "apply" for c in empty_calls))
+            finally:
+                sock_srv.close()
+
+    def test_we_control_reapply_active_clears_reset_properties(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "data"
+            ws_dir = root / "workshop"
+            ws_dir.mkdir(parents=True)
+            data_dir.mkdir(parents=True)
+            (data_dir / "we-properties.json").write_text(
+                json.dumps({"222222": {"speed": 0.5}}),
+                encoding="utf-8",
+            )
+            sock_path = root / "paper.sock"
+            sock_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                sock_srv.bind(str(sock_path))
+                captured_manifest: dict[str, object] = {}
+
+                def fake_run(argv: list[str], **kwargs):
+                    if len(argv) > 1 and argv[1] == "status":
+                        return _FakeCompletedProcess(
+                            0,
+                            stdout=json.dumps(
+                                {
+                                    "result": {
+                                        "assignments": [
+                                            {
+                                                "outputs": ["HDMI-A-5"],
+                                                "source": {
+                                                    "kind": "we",
+                                                    "path": str(ws_dir / "111111"),
+                                                    "properties": {"speed": 2},
+                                                },
+                                                "mute": True,
+                                                "layer": "background",
+                                            },
+                                            {
+                                                "outputs": ["eDP-1"],
+                                                "source": {
+                                                    "kind": "we",
+                                                    "path": str(ws_dir / "222222"),
+                                                    "properties": {"speed": 1},
+                                                },
+                                                "mute": True,
+                                                "layer": "background",
+                                            },
+                                        ]
+                                    }
+                                }
+                            ),
+                        )
+                    if len(argv) > 1 and argv[1] == "apply":
+                        captured_manifest.update(json.loads(kwargs["input"]))
+                    return _FakeCompletedProcess(0)
+
+                res = wd.handle_we_control(
+                    {"command": "reapply_active", "workshop_dir": str(ws_dir)},
+                    data_dir=data_dir,
+                    which=lambda n: "/usr/bin/skwd-paper-v2" if n == "skwd-paper-v2" else None,
+                    run_cmd=fake_run,
+                    socket_path=str(sock_path),
+                    assets_dir="/tmp/assets",
+                )
+                self.assertTrue(res["reapplied"])
+                assignments = captured_manifest["assignments"]
+                self.assertNotIn("properties", assignments[0]["source"])
+                self.assertEqual(assignments[1]["source"]["properties"], {"speed": 0.5})
+            finally:
+                sock_srv.close()
+
+    def test_video_bridge_resolve_and_missing_skwd_paper_fallback_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "data"
+            video = root / "clip.mp4"
+            video.write_bytes(b"video")
+
+            def fake_ffmpeg(argv: list[str], **kwargs):
+                Path(argv[-1]).write_bytes(b"\xff\xd8\xff\xe0jpg")
+                return _FakeCompletedProcess(0)
+
+            bridge = wd.prepare_video_bridge(
+                str(video),
+                data_dir=data_dir,
+                which=lambda n: "/usr/bin/ffmpeg" if n == "ffmpeg" else None,
+                run_cmd=fake_ffmpeg,
+            )
+            resolved = wd.handle_video_bridge_resolve(
+                {"video_id": bridge["video_id"]},
+                data_dir=data_dir,
+            )
+            self.assertEqual(resolved["type"], "video_bridge_resolved")
+            self.assertEqual(resolved["video_path"], str(video.resolve()))
+
+            with self.assertRaises(wd.DownloaderError):
+                wd.handle_video_bridge_resolve({"video_id": "deadbeef1234"}, data_dir=data_dir)
+
+            res = wd.handle_we_control(
+                {"command": "apply_video", "output": "eDP-1", "video_id": bridge["video_id"]},
+                data_dir=data_dir,
+                which=lambda _: None,
+            )
+            self.assertEqual(res["type"], "error")
+            self.assertEqual(res["code"], "skwd_paper_missing")
+            self.assertEqual(res["video_path"], str(video.resolve()))
 
 
 if __name__ == "__main__":

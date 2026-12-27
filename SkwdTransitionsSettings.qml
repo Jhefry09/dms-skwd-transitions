@@ -84,6 +84,8 @@ PluginSettings {
     property var _videoOptBatchPayload: null
 
     property bool sceneOptListLoaded: false
+    property string sceneOptGpuSummary: ""
+    property string sceneOptGpuEffective: ""
     property bool sceneOptListLoading: false
     property var sceneOptScenes: []
     property int sceneOptTotal: 0
@@ -324,7 +326,12 @@ PluginSettings {
         _sceneOptListPayload = {
             action: "we_scene_opt_list",
             workshop_dir: String(root.loadValue("steamWorkshopDir", "") || ""),
-            scene_opt: root.sceneOptConfigPayload()
+            scene_opt: root.sceneOptConfigPayload(),
+            gpu_preference: String(
+                (typeof weGpuPreferenceSetting !== "undefined" && weGpuPreferenceSetting.value)
+                    ? weGpuPreferenceSetting.value
+                    : root.loadValue("weGpuPreference", "auto-igpu")
+            || "auto-igpu")
         };
         sceneOptListProc.running = true;
     }
@@ -1506,6 +1513,8 @@ PluginSettings {
                             root.sceneOptScenes = data.scenes || [];
                             root.sceneOptTotal = Number(data.total) || 0;
                             root.sceneOptCustomCount = Number(data.custom_count) || 0;
+                            root.sceneOptGpuSummary = (data.gpu_info && data.gpu_info.summary) ? String(data.gpu_info.summary) : "";
+                            root.sceneOptGpuEffective = (data.gpu_info && data.gpu_info.effective_mode) ? String(data.gpu_info.effective_mode) : "";
                             root.sceneOptListLoaded = true;
                             root.sceneOptError = "";
                         }
@@ -1551,7 +1560,7 @@ PluginSettings {
                         if (data.type === "done" && data.action === "we_scene_opt_set") {
                             root.sceneOptStatusMessage = data.reset ? "Scene override reset to global defaults." : "Scene override saved.";
                             root.saveValue("weSceneOptNonce", Date.now());
-                            if (data.reset) {
+                            if (data.reset && String(data.id || "") === String(root.sceneOptExpandedId || "")) {
                                 root.sceneOptDraft = {
                                     max_dimension: "inherit",
                                     fps: "inherit",
@@ -1991,7 +2000,7 @@ PluginSettings {
         SelectionSetting {
             settingKey: "powerProfileOverride"
             label: "Profile Selection"
-            description: "Leave on Automatic to follow laptop power state, or force a profile manually."
+            description: "Leave on Automatic to follow system power state, or force a profile manually."
             defaultValue: ""
             options: root.powerOverrideOptions()
         }
@@ -3893,6 +3902,11 @@ PluginSettings {
                         label: "Arch Linux"
                         command: "sudo pacman -S ffmpeg"
                     }
+
+                    CopyableCommandRow {
+                        label: "Debian / Ubuntu"
+                        command: "sudo apt install ffmpeg"
+                    }
                 }
 
                 DCommon.M3WaveProgress {
@@ -4051,20 +4065,36 @@ PluginSettings {
         ToggleSetting {
             settingKey: "weLowVramMode"
             label: "Low-VRAM Mode (MSAA Off, Mipmaps Off)"
-            description: "Sets SKWD_PAPER_SCENE_MSAA=0 and SKWD_PAPER_TEX_MIPS=0 on the skwd-paper-v2 daemon (~33% less texture memory on Intel iGPU UMA). Restarts skwd-paper-v2 only when applied."
+            description: "Sets SKWD_PAPER_SCENE_MSAA=0 and SKWD_PAPER_TEX_MIPS=0 on the skwd-paper-v2 daemon (~33% less texture memory on shared/integrated GPU memory). Restarts skwd-paper-v2 only when applied."
             defaultValue: true
         }
 
         SelectionSetting {
+            id: weGpuPreferenceSetting
             settingKey: "weGpuPreference"
-            label: "GPU / Vulkan ICD Preference"
-            description: "Intel iGPU Only restricts Vulkan ICD discovery to Intel so skwd-wall-vk does not open /dev/nvidia0 or load libnvidia-gpucomp.so, and uses LIBVA_DRIVER_NAME=iHD."
+            label: "GPU / Vulkan Preference"
+            description: "On hybrid GPU systems, Integrated restricts Vulkan ICDs and VAAPI to the detected integrated GPU (Intel or AMD) so the discrete GPU stays asleep. On single-GPU systems, automatically uses the available GPU."
             defaultValue: "auto-igpu"
             options: [
-                { label: "Intel iGPU Only (No NVIDIA Wake)", value: "auto-igpu" },
-                { label: "Discrete GPU (Offload System RAM)", value: "discrete" },
-                { label: "System Default", value: "system" }
+                { label: "Integrated / Low-Power GPU (Recommended)", value: "auto-igpu" },
+                { label: "Discrete / High-Performance GPU", value: "discrete" },
+                { label: "System Default (Auto)", value: "system" }
             ]
+            onValueChanged: {
+                if (sceneOptSection.expanded) {
+                    root.refreshSceneOptList();
+                }
+            }
+        }
+
+        StyledText {
+            width: parent.width
+            visible: root.sceneOptGpuSummary !== ""
+            text: "Detected: " + root.sceneOptGpuSummary
+                + (root.sceneOptGpuEffective !== "" ? (" · Active: " + root.sceneOptGpuEffective) : "")
+            font.pixelSize: Theme.fontSizeSmall
+            color: Theme.surfaceVariantText
+            wrapMode: Text.WordWrap
         }
 
         Flow {
@@ -4643,6 +4673,14 @@ PluginSettings {
                         CopyableCommandRow {
                             label: "Arch Linux (AUR)"
                             command: "yay -S skwd-paper-bin"
+                        }
+
+                        StyledText {
+                            width: parent.width
+                            text: "Other distros (Debian, Ubuntu, openSUSE, NixOS): build skwd-paper from https://github.com/liixini/skwd-wall"
+                            font.pixelSize: Theme.fontSizeSmall - 1
+                            color: Theme.surfaceVariantText
+                            wrapMode: Text.WordWrap
                         }
                     }
 

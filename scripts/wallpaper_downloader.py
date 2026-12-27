@@ -15,6 +15,7 @@ import ipaddress
 import json
 import math
 import os
+import platform
 import re
 import select
 import shutil
@@ -150,11 +151,96 @@ VIDEO_RESOLUTION_LIMITS: dict[str, tuple[int, int, float]] = {
 VIDEO_ALLOWED_FPS = frozenset((0, 24, 30, 60))
 VIDEO_ALLOWED_ENCODERS = frozenset(("auto", "nvenc", "vaapi", "cpu"))
 VAAPI_DRIVERS = frozenset(("i915", "xe", "amdgpu", "radeon"))
-INTEL_IHD_DRI_PATHS = (
-    "/usr/lib64/dri/iHD_drv_video.so",
-    "/usr/lib/dri/iHD_drv_video.so",
-    "/usr/lib/x86_64-linux-gnu/dri/iHD_drv_video.so",
+_NON_RENDER_DRM_DRIVERS = frozenset(
+    ("simpledrm", "efi-framebuffer", "vkms", "evdi", "udl", "gm12u320")
 )
+_VENDOR_ICD_TOKENS: dict[str, tuple[str, ...]] = {
+    "intel": ("intel_icd", "intel_hasvk_icd"),
+    "amd": ("radeon_icd", "amd_icd"),
+    "nvidia": ("nvidia_icd", "nouveau_icd", "nvk_icd"),
+    "asahi": ("asahi_icd",),
+    "panfrost": ("panfrost_icd",),
+    "freedreno": ("freedreno_icd",),
+    "broadcom": ("broadcom_icd",),
+    "virtio": ("virtio_icd",),
+}
+_ICD_ARCH_SYNONYMS: dict[str, str] = {
+    "amd64": "x86_64",
+    "arm64": "aarch64",
+    "armv7": "armv7l",
+    "i386": "i686",
+}
+_KNOWN_ICD_ARCHES = frozenset(
+    ("x86_64", "amd64", "i686", "i386", "aarch64", "arm64", "armv7l", "armv7", "riscv64", "ppc64le", "s390x")
+)
+_BIT64_ARCHES = frozenset(("x86_64", "aarch64", "riscv64", "ppc64le", "s390x"))
+_PCI_ROOT_BUS_RE = re.compile(r"^pci[0-9a-f]{4}:[0-9a-f]{2}$", re.IGNORECASE)
+_PCI_SLOT_RE = re.compile(r"^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-9a-f]$", re.IGNORECASE)
+_DRM_CARD_RE = re.compile(r"^card(\d+)$")
+
+
+def _default_dri_dirs(
+    arch: str | None = None,
+    base_env: dict[str, str] | None = None,
+) -> tuple[Path, ...]:
+    env_map = os.environ if base_env is None else base_env
+    raw_dirs: list[str] = []
+    libva_path = str(env_map.get("LIBVA_DRIVERS_PATH") or "").strip()
+    if libva_path:
+        for entry in libva_path.split(":"):
+            entry = entry.strip()
+            if entry:
+                raw_dirs.append(entry)
+    machine = str(arch or platform.machine() or "x86_64").strip().lower()
+    norm_machine = _ICD_ARCH_SYNONYMS.get(machine, machine)
+    raw_dirs.extend(
+        (
+            "/run/opengl-driver/lib/dri",
+            "/usr/lib64/dri",
+            "/usr/lib/dri",
+            f"/usr/lib/{norm_machine}-linux-gnu/dri",
+            "/usr/lib/x86_64-linux-gnu/dri",
+        )
+    )
+    seen: set[str] = set()
+    out: list[Path] = []
+    for raw in raw_dirs:
+        if raw in seen:
+            continue
+        seen.add(raw)
+        out.append(Path(raw))
+    return tuple(out)
+
+
+def discover_vaapi_driver(
+    vendor: str,
+    *,
+    dri_dirs: tuple[Path, ...] | list[Path] | None = None,
+    dri_paths: tuple[str, ...] | None = None,
+    arch: str | None = None,
+    base_env: dict[str, str] | None = None,
+) -> str | None:
+    def _has_driver(filename: str) -> bool:
+        if dri_paths is not None:
+            return any(
+                Path(candidate).name == filename and Path(candidate).exists()
+                for candidate in dri_paths
+            )
+        dirs = _default_dri_dirs(arch=arch, base_env=base_env) if dri_dirs is None else dri_dirs
+        return any((Path(d) / filename).exists() for d in dirs)
+
+    norm_vendor = str(vendor or "").strip().lower()
+    if norm_vendor == "intel":
+        if _has_driver("iHD_drv_video.so"):
+            return "iHD"
+        if _has_driver("i965_drv_video.so"):
+            return "i965"
+        return None
+    if norm_vendor == "amd":
+        if _has_driver("radeonsi_drv_video.so"):
+            return "radeonsi"
+        return None
+    return None
 VIDEO_PROBE_TIMEOUT_SECONDS = 10
 VIDEO_ENCODER_PROBE_TIMEOUT_SECONDS = 10
 VIDEO_OPTIMIZE_TIMEOUT_SECONDS = 1800
@@ -1117,7 +1203,74 @@ def parse_pixabay_videos(
     }
 
 
-def _resolve_dest_dir(raw_dir: str) -> Path:
+def _default_wallpapers_dir(
+    *,
+    env: dict[str, str] | None = None,
+    user_dirs_path: Path | None = None,
+    home_dir: Path | None = None,
+) -> Path:
+    env_map = os.environ if env is None else env
+    home = (Path.home() if home_dir is None else home_dir).expanduser()
+    home_resolved = home.resolve()
+
+    def _normalize_pictures_path(raw: str) -> Path | None:
+        cleaned = raw.strip()
+        if not cleaned or "\x00" in cleaned:
+            return None
+        if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in ('"', "'"):
+            cleaned = cleaned[1:-1].strip()
+        if not cleaned or "\x00" in cleaned:
+            return None
+        cleaned = cleaned.replace("${HOME}", str(home)).replace("$HOME", str(home))
+        if cleaned.startswith("~/"):
+            cleaned = str(home / cleaned[2:])
+        elif cleaned == "~":
+            cleaned = str(home)
+        candidate = Path(cleaned)
+        if not candidate.is_absolute():
+            return None
+        resolved = candidate.resolve()
+        # XDG disables a user directory by pointing it directly at $HOME.
+        if resolved == home_resolved:
+            return None
+        return resolved
+
+    env_pics = _normalize_pictures_path(str(env_map.get("XDG_PICTURES_DIR") or ""))
+    if env_pics is not None:
+        return env_pics / "Wallpapers"
+
+    if user_dirs_path is not None:
+        cfg_file = user_dirs_path
+    else:
+        xdg_cfg = str(env_map.get("XDG_CONFIG_HOME") or "").strip()
+        cfg_root = Path(os.path.expanduser(xdg_cfg)) if xdg_cfg else home / ".config"
+        cfg_file = cfg_root / "user-dirs.dirs"
+
+    if cfg_file.is_file():
+        try:
+            for line in cfg_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+                stripped = line.strip()
+                if not stripped or stripped.startswith("#"):
+                    continue
+                if stripped.startswith("XDG_PICTURES_DIR="):
+                    value = stripped.split("=", 1)[1]
+                    pics_dir = _normalize_pictures_path(value)
+                    if pics_dir is not None:
+                        return pics_dir / "Wallpapers"
+                    break
+        except OSError:
+            pass
+
+    return (home / "Pictures" / "Wallpapers").resolve()
+
+
+def _resolve_dest_dir(
+    raw_dir: str,
+    *,
+    env: dict[str, str] | None = None,
+    user_dirs_path: Path | None = None,
+    home_dir: Path | None = None,
+) -> Path:
     value = str(raw_dir or "").strip()
     if value.lower().startswith("file://"):
         parsed = urllib.parse.urlparse(value)
@@ -1125,7 +1278,7 @@ def _resolve_dest_dir(raw_dir: str) -> Path:
             raise DownloaderError("Invalid destination directory")
         value = urllib.parse.unquote(parsed.path or "").strip()
     if not value:
-        value = "~/Pictures/Wallpapers"
+        return _default_wallpapers_dir(env=env, user_dirs_path=user_dirs_path, home_dir=home_dir)
     if "\x00" in value:
         raise DownloaderError("Invalid destination directory")
     return Path(os.path.expanduser(value)).resolve()
@@ -1726,14 +1879,15 @@ def _discover_vaapi_candidates(
     *,
     drm_root: Path = Path("/sys/class/drm"),
     dev_root: Path = Path("/dev/dri"),
-    dri_paths: tuple[str, ...] = INTEL_IHD_DRI_PATHS,
+    dri_paths: tuple[str, ...] | None = None,
+    dri_dirs: tuple[Path, ...] | list[Path] | None = None,
+    arch: str | None = None,
     env: dict[str, str] | None = None,
 ) -> list[tuple[str, dict[str, str | None]]]:
     base_env = os.environ if env is None else env
     candidates: list[tuple[str, dict[str, str | None]]] = []
     if not drm_root.is_dir():
         return candidates
-    has_ihd = any(Path(candidate).exists() for candidate in dri_paths)
     for entry in sorted(drm_root.glob("renderD*"), key=lambda p: p.name):
         dev_node = dev_root / entry.name
         if not dev_node.exists():
@@ -1747,12 +1901,29 @@ def _discover_vaapi_candidates(
             continue
         overrides: dict[str, str | None] = {}
         if driver_name in ("i915", "xe"):
-            if has_ihd:
-                overrides["LIBVA_DRIVER_NAME"] = "iHD"
+            vaapi = discover_vaapi_driver(
+                "intel",
+                dri_dirs=dri_dirs,
+                dri_paths=dri_paths,
+                arch=arch,
+                base_env=base_env,
+            )
+            if vaapi:
+                overrides["LIBVA_DRIVER_NAME"] = vaapi
             elif str(base_env.get("LIBVA_DRIVER_NAME") or "").strip().lower() == "nvidia":
                 overrides["LIBVA_DRIVER_NAME"] = None
         elif driver_name in ("amdgpu", "radeon"):
-            overrides["LIBVA_DRIVER_NAME"] = "radeonsi"
+            vaapi = discover_vaapi_driver(
+                "amd",
+                dri_dirs=dri_dirs,
+                dri_paths=dri_paths,
+                arch=arch,
+                base_env=base_env,
+            )
+            if vaapi:
+                overrides["LIBVA_DRIVER_NAME"] = vaapi
+            elif dri_paths is not None:
+                overrides["LIBVA_DRIVER_NAME"] = "radeonsi"
         candidates.append((str(dev_node), overrides))
     return candidates
 
@@ -3145,6 +3316,28 @@ def handle_video_bridge_prepare(
     )
 
 
+def handle_video_bridge_resolve(
+    request: dict[str, Any],
+    *,
+    data_dir: Path | None = None,
+) -> dict[str, Any]:
+    video_id = str(request.get("video_id") or "").strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{8,16}", video_id):
+        raise DownloaderError("Invalid video bridge ID")
+    entry = load_video_bridge_index(data_dir).get(video_id)
+    video_path_raw = str(entry.get("video_path") or "").strip() if isinstance(entry, dict) else ""
+    if not video_path_raw:
+        raise DownloaderError(f"Original video path not found for bridge ID {video_id}")
+    video_file = Path(video_path_raw).expanduser()
+    if not video_file.is_file():
+        raise DownloaderError(f"Original video file not found: {video_file}")
+    return {
+        "type": "video_bridge_resolved",
+        "video_id": video_id,
+        "video_path": str(video_file.resolve()),
+    }
+
+
 def handle_list_static_wallpapers(
     request: dict[str, Any],
     *,
@@ -3402,35 +3595,284 @@ def merge_scene_policies(
     return scene_policy, merged_idle
 
 
-def discover_intel_vulkan_icd(
-    icd_dir: Path = Path("/usr/share/vulkan/icd.d"),
-) -> str | None:
-    if not icd_dir.is_dir():
-        return None
-    preferred = icd_dir / "intel_icd.x86_64.json"
-    if preferred.is_file():
-        return str(preferred)
-    fallback_anv: list[Path] = []
-    fallback_hasvk: list[Path] = []
+def _default_vulkan_icd_dirs(
+    base_env: dict[str, str] | None = None,
+) -> tuple[Path, ...]:
+    env_map = os.environ if base_env is None else base_env
+    raw_dirs: list[str] = [
+        "/etc/vulkan/icd.d",
+        "/run/opengl-driver/share/vulkan/icd.d",
+    ]
+    xdg_data_dirs = str(env_map.get("XDG_DATA_DIRS") or "/usr/local/share:/usr/share")
+    for entry in xdg_data_dirs.split(":"):
+        entry = entry.strip()
+        if entry:
+            raw_dirs.append(os.path.join(entry, "vulkan", "icd.d"))
+    raw_dirs.append("/usr/share/vulkan/icd.d")
+    seen: set[str] = set()
+    out: list[Path] = []
+    for raw in raw_dirs:
+        norm = os.path.normpath(raw)
+        if norm in seen:
+            continue
+        seen.add(norm)
+        out.append(Path(norm))
+    return tuple(out)
+
+
+def _icd_matches_arch(filename_lower: str, arch: str | None = None) -> bool:
+    raw_arch = str(arch or platform.machine() or "x86_64").strip().lower()
+    host_arch = _ICD_ARCH_SYNONYMS.get(raw_arch, raw_arch)
+    stem = filename_lower[:-5] if filename_lower.endswith(".json") else filename_lower
+    arch_pattern = r"(?:^|[._-])(x86_64|amd64|i686|i386|aarch64|arm64|armv7l|armv7|riscv64|ppc64le|s390x|icd32|icd64)(?:$|[._-])"
+    found = re.findall(arch_pattern, stem)
+    if "icd32" in found:
+        return host_arch not in _BIT64_ARCHES
+    if "icd64" in found:
+        return host_arch in _BIT64_ARCHES
+    matched_arches = {_ICD_ARCH_SYNONYMS.get(tok, tok) for tok in found if tok in _KNOWN_ICD_ARCHES}
+    if not matched_arches:
+        return True
+    return host_arch in matched_arches
+
+
+def _icd_matches_token(filename_lower: str, token: str) -> bool:
+    stem = filename_lower[:-5] if filename_lower.endswith(".json") else filename_lower
+    if stem == token:
+        return True
+    if stem.startswith(token) and len(stem) > len(token):
+        return stem[len(token)] in (".", "_", "-")
+    return False
+
+
+def discover_system_gpus(
+    drm_root: Path = Path("/sys/class/drm"),
+) -> list[dict[str, Any]]:
+    if not drm_root.is_dir():
+        return []
+    cards: list[tuple[int, Path]] = []
     try:
-        for entry in sorted(icd_dir.iterdir(), key=lambda p: p.name):
-            if not entry.is_file() or not entry.name.endswith(".json"):
-                continue
-            low = entry.name.lower()
-            if "intel" not in low:
-                continue
-            if "i686" in low:
-                continue
-            if "hasvk" in low:
-                fallback_hasvk.append(entry)
-            else:
-                fallback_anv.append(entry)
+        for entry in drm_root.iterdir():
+            match = _DRM_CARD_RE.fullmatch(entry.name)
+            if match:
+                cards.append((int(match.group(1)), entry))
     except OSError:
+        return []
+    cards.sort(key=lambda pair: pair[0])
+
+    raw_gpus: list[dict[str, Any]] = []
+    for _idx, card_path in cards:
+        dev_path = card_path / "device"
+        if not dev_path.exists():
+            continue
+        driver = ""
+        driver_link = dev_path / "driver"
+        if driver_link.exists() or driver_link.is_symlink():
+            try:
+                driver = driver_link.resolve().name.lower()
+            except OSError:
+                driver = ""
+        if driver in _NON_RENDER_DRM_DRIVERS:
+            continue
+
+        vendor_id = ""
+        vendor_file = dev_path / "vendor"
+        if vendor_file.is_file():
+            try:
+                vendor_id = vendor_file.read_text(encoding="utf-8", errors="ignore").strip().lower()
+            except OSError:
+                vendor_id = ""
+
+        boot_vga = False
+        boot_file = dev_path / "boot_vga"
+        if boot_file.is_file():
+            try:
+                boot_vga = boot_file.read_text(encoding="utf-8", errors="ignore").strip() == "1"
+            except OSError:
+                boot_vga = False
+
+        on_root_bus = True
+        try:
+            real_dev = Path(os.path.realpath(dev_path))
+            parent_name = real_dev.parent.name
+            if _PCI_SLOT_RE.fullmatch(parent_name):
+                on_root_bus = False
+            elif _PCI_ROOT_BUS_RE.fullmatch(parent_name):
+                on_root_bus = True
+        except OSError:
+            on_root_bus = True
+
+        if vendor_id == "0x8086" or driver in ("i915", "xe"):
+            vendor = "intel"
+        elif vendor_id == "0x1002" or driver in ("amdgpu", "radeon"):
+            vendor = "amd"
+        elif vendor_id == "0x10de" or driver in ("nvidia", "nouveau", "nova"):
+            vendor = "nvidia"
+        elif driver == "asahi":
+            vendor = "asahi"
+        elif driver in ("panfrost", "panthor"):
+            vendor = "panfrost"
+        elif driver in ("msm", "freedreno"):
+            vendor = "freedreno"
+        elif driver in ("v3d", "vc4"):
+            vendor = "broadcom"
+        elif driver in ("virtio-pci", "virtio_gpu", "virtio"):
+            vendor = "virtio"
+        else:
+            vendor = driver or "unknown"
+
+        raw_gpus.append(
+            {
+                "card": card_path.name,
+                "vendor": vendor,
+                "vendor_id": vendor_id,
+                "driver": driver,
+                "boot_vga": boot_vga,
+                "_on_root_bus": on_root_bus,
+            }
+        )
+
+    # First pass: assign roles that do not depend on sibling GPUs.
+    for gpu in raw_gpus:
+        vendor = gpu["vendor"]
+        if vendor == "nvidia":
+            gpu["role"] = "discrete"
+        elif vendor == "intel":
+            gpu["role"] = "integrated" if gpu["_on_root_bus"] else "discrete"
+        elif vendor in ("asahi", "panfrost", "freedreno", "broadcom"):
+            gpu["role"] = "integrated"
+        elif vendor == "virtio":
+            gpu["role"] = "virtual"
+        else:
+            gpu["role"] = "unknown"
+
+    # Second pass: resolve AMD roles using topology and sibling GPUs.
+    amd_gpus = [g for g in raw_gpus if g["vendor"] == "amd"]
+    if amd_gpus:
+        if len(raw_gpus) == 1:
+            amd_gpus[0]["role"] = "integrated" if amd_gpus[0]["_on_root_bus"] else "unknown"
+        else:
+            others = [g for g in raw_gpus if g["vendor"] != "amd"]
+            has_nvidia = any(g["vendor"] == "nvidia" for g in others)
+            has_intel_igpu = any(g["vendor"] == "intel" and g["role"] == "integrated" for g in others)
+            has_intel_dgpu = any(g["vendor"] == "intel" and g["role"] == "discrete" for g in others)
+            if len(amd_gpus) > 1 and not others:
+                if any(g["boot_vga"] for g in amd_gpus):
+                    for g in amd_gpus:
+                        g["role"] = "integrated" if g["boot_vga"] else "discrete"
+                else:
+                    for idx, g in enumerate(amd_gpus):
+                        g["role"] = "integrated" if idx == 0 else "discrete"
+            else:
+                for g in amd_gpus:
+                    if has_nvidia:
+                        g["role"] = "integrated"
+                    elif has_intel_igpu:
+                        g["role"] = "discrete"
+                    elif has_intel_dgpu:
+                        g["role"] = "integrated"
+                    elif len(amd_gpus) > 1:
+                        g["role"] = "integrated" if g["boot_vga"] else "discrete"
+                    else:
+                        g["role"] = "integrated" if g["boot_vga"] else "unknown"
+
+    return [
+        {
+            "card": g["card"],
+            "vendor": g["vendor"],
+            "vendor_id": g["vendor_id"],
+            "driver": g["driver"],
+            "role": g["role"],
+            "boot_vga": bool(g["boot_vga"]),
+        }
+        for g in raw_gpus
+    ]
+
+
+def discover_vulkan_icds_for_vendors(
+    vendors: list[str] | tuple[str, ...],
+    *,
+    icd_dirs: tuple[Path, ...] | list[Path] | None = None,
+    arch: str | None = None,
+    base_env: dict[str, str] | None = None,
+) -> list[str]:
+    dirs = _default_vulkan_icd_dirs(base_env) if icd_dirs is None else tuple(icd_dirs)
+    existing_entries: list[tuple[str, Path]] = []
+    for icd_dir in dirs:
+        if not icd_dir.is_dir():
+            continue
+        try:
+            for entry in sorted(icd_dir.iterdir(), key=lambda p: p.name):
+                if not entry.is_file() or not entry.name.endswith(".json"):
+                    continue
+                low = entry.name.lower()
+                if "lvp_icd" in low:
+                    continue
+                if not _icd_matches_arch(low, arch=arch):
+                    continue
+                existing_entries.append((low, entry))
+        except OSError:
+            continue
+
+    seen_real: set[str] = set()
+    found: list[str] = []
+    for vendor in vendors:
+        norm_vendor = str(vendor or "").strip().lower()
+        tokens = _VENDOR_ICD_TOKENS.get(norm_vendor, ())
+        for token in tokens:
+            for low, entry in existing_entries:
+                if not _icd_matches_token(low, token):
+                    continue
+                real_key = os.path.realpath(entry)
+                if real_key in seen_real:
+                    continue
+                seen_real.add(real_key)
+                found.append(str(entry))
+    return found
+
+
+def _display_vendor_name(vendor: str) -> str:
+    labels = {
+        "intel": "Intel",
+        "amd": "AMD",
+        "nvidia": "NVIDIA",
+        "asahi": "Apple Asahi",
+        "panfrost": "ARM Panfrost",
+        "freedreno": "Qualcomm Freedreno",
+        "broadcom": "Broadcom",
+        "virtio": "VirtIO",
+    }
+    return labels.get(str(vendor or "").lower(), str(vendor or "Unknown").upper())
+
+
+def _apply_conflicting_vaapi(
+    env: dict[str, str],
+    vendor: str,
+    *,
+    dri_dirs: tuple[Path, ...],
+    arch: str | None,
+) -> str | None:
+    cur_va = str(env.get("LIBVA_DRIVER_NAME") or "").strip().lower()
+    if vendor == "nvidia":
+        if cur_va in ("ihd", "i965", "radeonsi"):
+            env.pop("LIBVA_DRIVER_NAME", None)
         return None
-    if fallback_anv:
-        return str(fallback_anv[0])
-    if fallback_hasvk:
-        return str(fallback_hasvk[0])
+    if vendor == "intel":
+        if cur_va in ("radeonsi", "nvidia"):
+            vaapi = discover_vaapi_driver("intel", dri_dirs=dri_dirs, arch=arch, base_env=env)
+            if vaapi:
+                env["LIBVA_DRIVER_NAME"] = vaapi
+                return vaapi
+            env.pop("LIBVA_DRIVER_NAME", None)
+        return None
+    if vendor == "amd":
+        if cur_va in ("ihd", "i965", "nvidia"):
+            vaapi = discover_vaapi_driver("amd", dri_dirs=dri_dirs, arch=arch, base_env=env)
+            if vaapi:
+                env["LIBVA_DRIVER_NAME"] = vaapi
+                return vaapi
+            env.pop("LIBVA_DRIVER_NAME", None)
+        return None
     return None
 
 
@@ -3438,7 +3880,11 @@ def build_skwd_paper_env(
     daemon_env: dict[str, Any] | None,
     *,
     base_env: dict[str, str] | None = None,
-    icd_dir: Path = Path("/usr/share/vulkan/icd.d"),
+    icd_dir: Path | None = None,
+    icd_dirs: tuple[Path, ...] | list[Path] | None = None,
+    drm_root: Path = Path("/sys/class/drm"),
+    dri_dirs: tuple[Path, ...] | list[Path] | None = None,
+    arch: str | None = None,
 ) -> tuple[dict[str, str], str]:
     env = dict(os.environ if base_env is None else base_env)
     cfg = daemon_env if isinstance(daemon_env, dict) else {}
@@ -3447,42 +3893,175 @@ def build_skwd_paper_env(
     if gpu_pref not in WE_GPU_PREFERENCES:
         gpu_pref = "auto-igpu"
 
-    applied: dict[str, str] = {}
+    if icd_dirs is not None:
+        effective_icd_dirs = tuple(icd_dirs)
+    elif icd_dir is not None:
+        effective_icd_dirs = (icd_dir,)
+    else:
+        effective_icd_dirs = _default_vulkan_icd_dirs(env)
+    effective_dri_dirs = (
+        _default_dri_dirs(arch=arch, base_env=env) if dri_dirs is None else tuple(dri_dirs)
+    )
+
     if low_vram:
         env["SKWD_PAPER_SCENE_MSAA"] = "0"
         env["SKWD_PAPER_TEX_MIPS"] = "0"
-        applied["SKWD_PAPER_SCENE_MSAA"] = "0"
-        applied["SKWD_PAPER_TEX_MIPS"] = "0"
     else:
         env.pop("SKWD_PAPER_SCENE_MSAA", None)
         env.pop("SKWD_PAPER_TEX_MIPS", None)
 
-    intel_icd = discover_intel_vulkan_icd(icd_dir) if gpu_pref == "auto-igpu" else None
+    gpus = discover_system_gpus(drm_root=drm_root)
+    is_hybrid = len(gpus) >= 2
+    igpus = [g for g in gpus if g["role"] == "integrated"]
+    dgpus = [g for g in gpus if g["role"] == "discrete"]
+
     if gpu_pref == "auto-igpu":
-        if intel_icd:
-            env["VK_ICD_FILENAMES"] = intel_icd
-            env["VK_DRIVER_FILES"] = intel_icd
-            applied["VK_ICD_FILENAMES"] = intel_icd
-            applied["VK_DRIVER_FILES"] = intel_icd
-        env["SKWD_VK_DEVICE"] = "integrated"
-        env["LIBVA_DRIVER_NAME"] = "iHD"
-        applied["SKWD_VK_DEVICE"] = "integrated"
-        applied["LIBVA_DRIVER_NAME"] = "iHD"
+        if is_hybrid and igpus:
+            igpu_vendors = list(dict.fromkeys(g["vendor"] for g in igpus))
+            icds = discover_vulkan_icds_for_vendors(
+                igpu_vendors,
+                icd_dirs=effective_icd_dirs,
+                arch=arch,
+                base_env=env,
+            )
+            if icds:
+                joined = ":".join(icds)
+                env["VK_ICD_FILENAMES"] = joined
+                env["VK_DRIVER_FILES"] = joined
+            env["SKWD_VK_DEVICE"] = "integrated"
+            vaapi = discover_vaapi_driver(
+                igpu_vendors[0],
+                dri_dirs=effective_dri_dirs,
+                arch=arch,
+                base_env=env,
+            )
+            if vaapi:
+                env["LIBVA_DRIVER_NAME"] = vaapi
+            elif (
+                igpu_vendors[0] in ("intel", "amd")
+                and str(env.get("LIBVA_DRIVER_NAME") or "").strip().lower() == "nvidia"
+            ):
+                env.pop("LIBVA_DRIVER_NAME", None)
+        elif len(gpus) == 1:
+            env.pop("SKWD_VK_DEVICE", None)
+            _apply_conflicting_vaapi(
+                env,
+                gpus[0]["vendor"],
+                dri_dirs=effective_dri_dirs,
+                arch=arch,
+            )
+        else:
+            if is_hybrid:
+                env["SKWD_VK_DEVICE"] = "integrated"
+            else:
+                env.pop("SKWD_VK_DEVICE", None)
     elif gpu_pref == "discrete":
         env.pop("VK_ICD_FILENAMES", None)
         env.pop("VK_DRIVER_FILES", None)
         env["SKWD_VK_DEVICE"] = "discrete"
-        applied["SKWD_VK_DEVICE"] = "discrete"
+        if dgpus:
+            _apply_conflicting_vaapi(
+                env,
+                dgpus[0]["vendor"],
+                dri_dirs=effective_dri_dirs,
+                arch=arch,
+            )
     else:
         env.pop("SKWD_VK_DEVICE", None)
 
+    controlled_keys = (
+        "SKWD_PAPER_SCENE_MSAA",
+        "SKWD_PAPER_TEX_MIPS",
+        "VK_ICD_FILENAMES",
+        "VK_DRIVER_FILES",
+        "SKWD_VK_DEVICE",
+        "LIBVA_DRIVER_NAME",
+    )
+    controlled_state = {key: env.get(key) for key in controlled_keys}
     fp_payload = json.dumps(
-        {"low_vram": low_vram, "gpu_preference": gpu_pref, "env": applied},
+        {"low_vram": low_vram, "gpu_preference": gpu_pref, "env": controlled_state},
         sort_keys=True,
         separators=(",", ":"),
     )
     fingerprint = hashlib.sha256(fp_payload.encode("utf-8")).hexdigest()[:16]
     return env, fingerprint
+
+
+def describe_gpu_selection(
+    gpu_preference: str = "auto-igpu",
+    *,
+    drm_root: Path = Path("/sys/class/drm"),
+    icd_dir: Path | None = None,
+    icd_dirs: tuple[Path, ...] | list[Path] | None = None,
+    dri_dirs: tuple[Path, ...] | list[Path] | None = None,
+    arch: str | None = None,
+    base_env: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    pref = str(gpu_preference or "auto-igpu").strip().lower()
+    if pref not in WE_GPU_PREFERENCES:
+        pref = "auto-igpu"
+    gpus = discover_system_gpus(drm_root=drm_root)
+    is_hybrid = len(gpus) >= 2
+    env, _fp = build_skwd_paper_env(
+        {"low_vram": False, "gpu_preference": pref},
+        base_env=base_env,
+        icd_dir=icd_dir,
+        icd_dirs=icd_dirs,
+        drm_root=drm_root,
+        dri_dirs=dri_dirs,
+        arch=arch,
+    )
+
+    if not gpus:
+        summary = "No GPU detected"
+    elif len(gpus) == 1:
+        summary = f"{_display_vendor_name(gpus[0]['vendor'])} (single GPU)"
+    else:
+        summary = " + ".join(
+            f"{_display_vendor_name(g['vendor'])} ({g['role']})" for g in gpus
+        )
+
+    parts: list[str] = []
+    if pref == "system":
+        parts.append("System Default")
+    elif pref == "discrete":
+        parts.append("Discrete GPU")
+    elif is_hybrid and any(g["role"] == "integrated" for g in gpus):
+        parts.append("Integrated GPU")
+    elif len(gpus) == 1:
+        parts.append("Single GPU")
+    else:
+        parts.append("Auto")
+
+    icd_val = env.get("VK_ICD_FILENAMES") or ""
+    if icd_val:
+        icd_names = [Path(p).name for p in icd_val.split(":") if p]
+        vendors_lbl = []
+        for g in gpus:
+            if g["role"] == "integrated":
+                lbl = _display_vendor_name(g["vendor"])
+                if lbl not in vendors_lbl:
+                    vendors_lbl.append(lbl)
+        if vendors_lbl:
+            parts.append(f"{'/'.join(vendors_lbl)} Vulkan ICD ({len(icd_names)})")
+        else:
+            parts.append(f"Vulkan ICD ({len(icd_names)})")
+    else:
+        parts.append("System Vulkan ICDs")
+
+    vaapi_val = env.get("LIBVA_DRIVER_NAME") or ""
+    if vaapi_val and pref != "system":
+        parts.append(f"VAAPI: {vaapi_val}")
+
+    return {
+        "gpus": gpus,
+        "is_hybrid": is_hybrid,
+        "summary": summary,
+        "effective_mode": " · ".join(parts),
+        "vk_device": env.get("SKWD_VK_DEVICE") or "",
+        "vk_icd_files": icd_val,
+        "libva_driver_name": vaapi_val,
+    }
 
 
 def _load_skwd_paper_env_fingerprint(data_dir: Path | None = None) -> str:
@@ -3936,37 +4515,46 @@ def parse_steam_items(
     }
 
 
-def _default_steam_roots(home: Path | None = None) -> list[Path]:
+def _default_steam_roots(
+    home: Path | None = None,
+    *,
+    env: dict[str, str] | None = None,
+) -> list[Path]:
     base = Path.home() if home is None else home
-    return [
-        base / ".local" / "share" / "Steam",
-        base / ".steam" / "steam",
-        base
-        / ".var"
-        / "app"
-        / "com.valvesoftware.Steam"
-        / ".local"
-        / "share"
-        / "Steam",
-    ]
+    env_map = os.environ if env is None else env
+    roots: list[Path] = []
+    xdg_data = str(env_map.get("XDG_DATA_HOME") or "").strip()
+    if xdg_data:
+        roots.append(Path(os.path.expanduser(xdg_data)) / "Steam")
+    roots.extend(
+        [
+            base / ".local" / "share" / "Steam",
+            base / ".steam" / "steam",
+            base
+            / ".var"
+            / "app"
+            / "com.valvesoftware.Steam"
+            / ".local"
+            / "share"
+            / "Steam",
+            base / "snap" / "steam" / "common" / ".local" / "share" / "Steam",
+        ]
+    )
+    return roots
 
 
-def _default_steam_vdf_paths(home: Path | None = None) -> list[Path]:
+def _default_steam_vdf_paths(
+    home: Path | None = None,
+    *,
+    env: dict[str, str] | None = None,
+) -> list[Path]:
     base = Path.home() if home is None else home
-    return [
-        base / ".local" / "share" / "Steam" / "steamapps" / "libraryfolders.vdf",
-        base / ".local" / "share" / "Steam" / "config" / "libraryfolders.vdf",
-        base / ".steam" / "steam" / "steamapps" / "libraryfolders.vdf",
-        base
-        / ".var"
-        / "app"
-        / "com.valvesoftware.Steam"
-        / ".local"
-        / "share"
-        / "Steam"
-        / "steamapps"
-        / "libraryfolders.vdf",
-    ]
+    paths: list[Path] = []
+    for root in _default_steam_roots(home, env=env):
+        paths.append(root / "steamapps" / "libraryfolders.vdf")
+        if root.name == "Steam":
+            paths.append(root / "config" / "libraryfolders.vdf")
+    return paths
 
 
 def discover_we_assets_dir(
@@ -5091,6 +5679,7 @@ def is_steam_client_running(
         [
             Path.home() / ".steam" / "steam.pid",
             Path.home() / ".var" / "app" / "com.valvesoftware.Steam" / ".steam" / "steam.pid",
+            Path.home() / "snap" / "steam" / "common" / ".steam" / "steam.pid",
         ]
         if pid_files is None
         else pid_files
@@ -5355,6 +5944,10 @@ def _find_terminal_command(
             "ghostty",
             "konsole",
             "gnome-terminal",
+            "ptyxis",
+            "xfce4-terminal",
+            "tilix",
+            "xterm",
         ]
     )
     term_path = ""
@@ -5374,8 +5967,10 @@ def _find_terminal_command(
         return base, [term_path, "--hold", "-e", *login_argv]
     if base == "wezterm":
         return base, [term_path, "start", "--", *login_argv]
-    if base == "gnome-terminal":
+    if base in ("gnome-terminal", "ptyxis"):
         return base, [term_path, "--", *login_argv]
+    if base == "xfce4-terminal":
+        return base, [term_path, "-x", *login_argv]
     if base == "xdg-terminal-exec":
         return base, [term_path, *login_argv]
     return base, [term_path, "-e", *login_argv]
@@ -6363,11 +6958,15 @@ def handle_we_scene_opt_list(
             "effective": effective,
         })
 
+    gpu_preference = str(request.get("gpu_preference") or "auto-igpu").strip().lower()
+    gpu_info = describe_gpu_selection(gpu_preference)
+
     return {
         "type": "we_scene_opt_list",
         "total": len(scenes),
         "custom_count": sum(1 for s in scenes if s["has_opt_override"]),
         "scenes": scenes,
+        "gpu_info": gpu_info,
     }
 
 
@@ -6508,8 +7107,11 @@ def handle_we_control(
                 kind = str(src.get("kind") or "").lower()
                 if kind == "we":
                     wid = _extract_workshop_id_from_source_path(str(src.get("path") or ""))
-                    if wid and saved_props_all.get(wid):
-                        src["properties"] = saved_props_all[wid]
+                    if wid:
+                        if saved_props_all.get(wid):
+                            src["properties"] = saved_props_all[wid]
+                        else:
+                            src.pop("properties", None)
                     if global_scene_opt is not None or wid in saved_scene_opts or power_scene_cap is not None:
                         eff = resolve_effective_scene_opt(global_scene_opt, saved_scene_opts.get(wid), power_scene_cap)
                         we_opts_list.append(eff)
@@ -6637,6 +7239,7 @@ def handle_we_control(
                 "command": "apply_video",
                 "output": output,
                 "video_id": video_id,
+                "video_path": real_video_path,
                 "message": "skwd-paper-v2 is not installed; falling back to native DMS video playback.",
             }
 
@@ -6730,6 +7333,15 @@ def handle_we_control(
                     preserved_before_restart = _build_preserved_paper_assignments(
                         paper_bin, output, run_cmd=run_cmd
                     )
+                    if preserved_before_restart is None:
+                        return {
+                            "type": "error",
+                            "code": "skwd_paper_status_failed",
+                            "command": "apply_video",
+                            "output": output,
+                            "video_id": video_id,
+                            "message": "Could not read active skwd-paper assignments before restarting daemon; aborting to preserve other monitors.",
+                        }
                 daemon_restarted = _restart_skwd_paper_if_env_changed(
                     paper_bin, sock, env_fp, data_dir=data_dir, run_cmd=run_cmd, env=child_env
                 )
@@ -6938,6 +7550,15 @@ def handle_we_control(
                     preserved_before_restart = _build_preserved_paper_assignments(
                         paper_bin, output, run_cmd=run_cmd
                     )
+                    if preserved_before_restart is None:
+                        return {
+                            "type": "error",
+                            "code": "skwd_paper_status_failed",
+                            "command": "apply",
+                            "output": output,
+                            "workshop_id": workshop_id,
+                            "message": "Could not read active skwd-paper assignments before restarting daemon; aborting to preserve other monitors.",
+                        }
                 daemon_restarted = _restart_skwd_paper_if_env_changed(
                     paper_bin, sock, env_fp, data_dir=data_dir, run_cmd=run_cmd, env=child_env
                 )
@@ -7052,6 +7673,8 @@ def dispatch(
         return handle_we_scene_opt_set(request)
     if action == "video_bridge_prepare":
         return handle_video_bridge_prepare(request)
+    if action == "video_bridge_resolve":
+        return handle_video_bridge_resolve(request)
     if action == "list_static_wallpapers":
         return handle_list_static_wallpapers(request)
     if action == "we_control":
