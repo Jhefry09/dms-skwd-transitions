@@ -296,6 +296,7 @@ DFloatingWindow {
     property var _steamStatusPayload: null
     property var _steamDeletePayload: null
     property var _steamPropsPayload: null
+    property var _steamOptPayload: null
 
     // Steam delete & scene properties state
     property string confirmDeleteId: ""
@@ -308,6 +309,14 @@ DFloatingWindow {
     property var steamPropsDraft: ({})
     property bool steamPropsHasOverrides: false
     property string steamPropsError: ""
+
+    property bool steamOptOpen: false
+    property bool steamOptLoading: false
+    property bool steamOptSaving: false
+    property var steamOptDraft: ({})
+    property bool steamOptHasOverrides: false
+    property string steamOptError: ""
+    readonly property bool hasActiveBackgroundOps: downloadBusy || steamDeleteBusy || steamPropsSaving || steamOptSaving || steamPropsProc.running || steamOptProc.running
 
     readonly property var steamQuickColors: [
         "#ffffff", "#000000", "#ef4444", "#f97316",
@@ -562,6 +571,7 @@ DFloatingWindow {
                     }
                 }
             }
+            if (typeof saved.searchQuery === "string") searchQuery = saved.searchQuery;
             if (typeof saved.whCatGeneral === "boolean") whCatGeneral = saved.whCatGeneral;
             if (typeof saved.whCatAnime === "boolean") whCatAnime = saved.whCatAnime;
             if (typeof saved.whCatPeople === "boolean") whCatPeople = saved.whCatPeople;
@@ -604,6 +614,7 @@ DFloatingWindow {
             if (typeof PluginService !== "undefined" && typeof PluginService.savePluginState === "function") {
                 PluginService.savePluginState(pluginId, "downloaderState", {
                     activeSource: activeSource,
+                    searchQuery: searchQuery,
                     whCatGeneral: whCatGeneral,
                     whCatAnime: whCatAnime,
                     whCatPeople: whCatPeople,
@@ -1121,11 +1132,17 @@ DFloatingWindow {
         steamUnsubscribePromptId = "";
         steamPropsOpen = false;
         steamPropsLoading = false;
-        steamPropsSaving = false;
+        steamPropsSaving = steamPropsProc.running;
         steamPropsList = [];
         steamPropsDraft = ({});
         steamPropsHasOverrides = false;
         steamPropsError = "";
+        steamOptOpen = false;
+        steamOptLoading = false;
+        steamOptSaving = steamOptProc.running;
+        steamOptDraft = ({});
+        steamOptHasOverrides = false;
+        steamOptError = "";
     }
 
     function requestSteamDelete(itemId) {
@@ -1158,6 +1175,9 @@ DFloatingWindow {
             steamPropsOpen = false;
             return;
         }
+        if (steamPropsSaving)
+            return;
+        steamOptOpen = false;
         steamPropsOpen = true;
         steamPropsLoading = true;
         steamPropsError = "";
@@ -1176,6 +1196,75 @@ DFloatingWindow {
         const next = Object.assign({}, steamPropsDraft);
         next[name] = val;
         steamPropsDraft = next;
+    }
+
+    function toggleSteamOpt(itemId) {
+        const cleanId = String(itemId || "").trim();
+        if (!cleanId)
+            return;
+        if (steamOptOpen) {
+            steamOptOpen = false;
+            return;
+        }
+        if (steamOptSaving)
+            return;
+        steamPropsOpen = false;
+        steamOptOpen = true;
+        steamOptLoading = true;
+        steamOptError = "";
+        steamOptDraft = {
+            max_dimension: "inherit",
+            fps: "inherit",
+            effect_preset: "inherit",
+            disable_particles: "inherit",
+            idle_seconds: "inherit"
+        };
+        _steamOptPayload = {
+            action: "we_scene_opt_list",
+            workshop_dir: steamWorkshopDir
+        };
+        steamOptProc.running = false;
+        steamOptProc.running = true;
+    }
+
+    function updateSteamOptDraft(key, val) {
+        const next = Object.assign({}, steamOptDraft);
+        next[key] = val;
+        steamOptDraft = next;
+    }
+
+    function saveSteamOpt(resetAll) {
+        if (!detailItem || !detailItem.id || steamOptSaving)
+            return;
+        steamOptSaving = true;
+        steamOptError = "";
+        if (resetAll) {
+            _steamOptPayload = {
+                action: "we_scene_opt_set",
+                id: String(detailItem.id),
+                reset: true
+            };
+        } else {
+            const ov = {};
+            if (steamOptDraft.max_dimension && steamOptDraft.max_dimension !== "inherit")
+                ov.max_dimension = parseInt(String(steamOptDraft.max_dimension), 10);
+            if (steamOptDraft.fps && steamOptDraft.fps !== "inherit")
+                ov.fps = parseInt(String(steamOptDraft.fps), 10);
+            if (steamOptDraft.effect_preset && steamOptDraft.effect_preset !== "inherit")
+                ov.effect_preset = String(steamOptDraft.effect_preset);
+            if (steamOptDraft.disable_particles && steamOptDraft.disable_particles !== "inherit")
+                ov.disable_particles = steamOptDraft.disable_particles === "true";
+            if (steamOptDraft.idle_seconds && steamOptDraft.idle_seconds !== "inherit")
+                ov.idle_seconds = parseInt(String(steamOptDraft.idle_seconds), 10);
+            _steamOptPayload = {
+                action: "we_scene_opt_set",
+                id: String(detailItem.id),
+                reset: false,
+                overrides: ov
+            };
+        }
+        steamOptProc.running = false;
+        steamOptProc.running = true;
     }
 
     function propSliderScale(prop) {
@@ -1626,7 +1715,9 @@ DFloatingWindow {
                             root.steamPropsError = "";
                         } else if (data.type === "done" && data.action === "steam_properties_set") {
                             const targetId = String(data.id || "");
-                            root.steamPropsHasOverrides = !data.reset && Object.keys(data.properties || {}).length > 0;
+                            if (root.detailItem && String(root.detailItem.id || "") === targetId) {
+                                root.steamPropsHasOverrides = !data.reset && Object.keys(data.properties || {}).length > 0;
+                            }
                             root.statusBanner = data.reset ? "Scene properties reset to defaults" : "Scene properties saved";
                             root.weScenePropertiesUpdated(targetId);
                             if (data.reset) {
@@ -1660,6 +1751,86 @@ DFloatingWindow {
                 if (exitCode !== 0 && root.steamPropsError === "") {
                     const err = (steamPropsStderr.text || "").trim();
                     root.steamPropsError = err !== "" ? err : ("Scene properties request failed (exit " + exitCode + ")");
+                }
+            }
+        }
+
+        Process {
+            id: steamOptProc
+            command: ["python3", root.downloaderScript]
+            stdinEnabled: true
+
+            onStarted: {
+                if (root._steamOptPayload)
+                    write(JSON.stringify(root._steamOptPayload) + "\n");
+            }
+
+            stdout: StdioCollector {
+                onStreamFinished: {
+                    const lines = text.trim().split("\n").filter(l => l.trim() !== "");
+                    if (lines.length === 0)
+                        return;
+                    try {
+                        const data = JSON.parse(lines[lines.length - 1]);
+                        if (data.type === "error") {
+                            root.steamOptError = String(data.message || "Failed to update scene optimization");
+                            return;
+                        }
+                        if (data.type === "we_scene_opt_list") {
+                            if (!root.steamOptOpen || !root.detailItem)
+                                return;
+                            const targetId = String(root.detailItem.id || "");
+                            const scenes = data.scenes || [];
+                            let ov = {};
+                            for (let i = 0; i < scenes.length; i++) {
+                                if (String(scenes[i].id || "") === targetId) {
+                                    ov = scenes[i].overrides || {};
+                                    break;
+                                }
+                            }
+                            root.steamOptHasOverrides = Object.keys(ov).length > 0;
+                            root.steamOptDraft = {
+                                max_dimension: ov.max_dimension !== undefined ? String(ov.max_dimension) : "inherit",
+                                fps: ov.fps !== undefined ? String(ov.fps) : "inherit",
+                                effect_preset: ov.effect_preset !== undefined ? String(ov.effect_preset) : "inherit",
+                                disable_particles: ov.disable_particles !== undefined ? (ov.disable_particles ? "true" : "false") : "inherit",
+                                idle_seconds: ov.idle_seconds !== undefined ? String(ov.idle_seconds) : "inherit"
+                            };
+                            root.steamOptError = "";
+                        } else if (data.type === "done" && data.action === "we_scene_opt_set") {
+                            const targetId = String(data.id || "");
+                            const isCurrentScene = !!root.detailItem && String(root.detailItem.id || "") === targetId;
+                            root.statusBanner = data.reset ? "Scene optimization reset to global defaults" : "Scene optimization saved";
+                            if (isCurrentScene) {
+                                root.steamOptHasOverrides = !data.reset && Object.keys(data.overrides || {}).length > 0;
+                                if (data.reset) {
+                                    root.steamOptDraft = {
+                                        max_dimension: "inherit",
+                                        fps: "inherit",
+                                        effect_preset: "inherit",
+                                        disable_particles: "inherit",
+                                        idle_seconds: "inherit"
+                                    };
+                                }
+                            }
+                            root.weScenePropertiesUpdated(targetId);
+                        }
+                    } catch (e) {
+                        root.steamOptError = "Invalid scene optimization response";
+                    }
+                }
+            }
+
+            stderr: StdioCollector {
+                id: steamOptStderr
+            }
+
+            onExited: exitCode => {
+                root.steamOptLoading = false;
+                root.steamOptSaving = false;
+                if (exitCode !== 0 && root.steamOptError === "") {
+                    const err = (steamOptStderr.text || "").trim();
+                    root.steamOptError = err !== "" ? err : ("Scene optimization request failed (exit " + exitCode + ")");
                 }
             }
         }
@@ -3019,7 +3190,9 @@ DFloatingWindow {
 
                         Rectangle {
                             id: detailMediaBox
-                            width: root.steamPropsOpen ? Math.max(180, parent.width - propsPanel.width - Theme.spacingM) : parent.width
+                            width: root.steamPropsOpen
+                                ? Math.max(180, parent.width - propsPanel.width - Theme.spacingM)
+                                : (root.steamOptOpen ? Math.max(180, parent.width - sceneOptPanel.width - Theme.spacingM) : parent.width)
                             height: parent.height
                             radius: Theme.cornerRadius
                             color: "#0b0d10"
@@ -3352,6 +3525,262 @@ DFloatingWindow {
                                 }
                             }
                         }
+
+                        Rectangle {
+                            id: sceneOptPanel
+                            visible: root.steamOptOpen
+                            width: Math.min(340, Math.floor(parent.width * 0.42))
+                            height: parent.height
+                            radius: Theme.cornerRadius
+                            color: Theme.cardSurface
+                            border.width: 1
+                            border.color: Theme.outlineMedium
+                            clip: true
+
+                            Column {
+                                anchors.fill: parent
+                                anchors.margins: Theme.spacingM
+                                spacing: Theme.spacingS
+
+                                Row {
+                                    id: optHeaderRow
+                                    width: parent.width
+                                    spacing: Theme.spacingS
+
+                                    StyledText {
+                                        width: parent.width - optCloseBtn.width - Theme.spacingS
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        text: "Optimize Scene"
+                                        font.pixelSize: Theme.fontSizeMedium
+                                        font.weight: Font.Bold
+                                        color: Theme.surfaceText
+                                    }
+
+                                    DCommon.DActionButton {
+                                        id: optCloseBtn
+                                        iconName: "close"
+                                        tooltipText: "Close"
+                                        onClicked: root.steamOptOpen = false
+                                    }
+                                }
+
+                                StyledText {
+                                    id: optErrText
+                                    width: parent.width
+                                    visible: root.steamOptError !== ""
+                                    text: root.steamOptError
+                                    font.pixelSize: Theme.fontSizeSmall
+                                    color: Theme.error
+                                    wrapMode: Text.WordWrap
+                                }
+
+                                DCommon.DSpinner {
+                                    id: optSpinner
+                                    visible: root.steamOptLoading
+                                    anchors.horizontalCenter: parent.horizontalCenter
+                                    size: 28
+                                }
+
+                                Flickable {
+                                    width: parent.width
+                                    height: Math.max(60, parent.height - optHeaderRow.height - optFooterRow.height
+                                                     - (optErrText.visible ? optErrText.height + Theme.spacingS : 0)
+                                                     - (optSpinner.visible ? optSpinner.height + Theme.spacingS : 0)
+                                                     - Theme.spacingS * 2)
+                                    contentWidth: width
+                                    contentHeight: optCol.implicitHeight
+                                    clip: true
+
+                                    Column {
+                                        id: optCol
+                                        width: parent.width
+                                        spacing: Theme.spacingS
+
+                                        StyledText {
+                                            width: parent.width
+                                            text: "Override global Scene Optimization defaults for this scene only. Active Power Profiles may still cap these on battery."
+                                            font.pixelSize: Theme.fontSizeSmall
+                                            color: Theme.surfaceVariantText
+                                            wrapMode: Text.WordWrap
+                                        }
+
+                                        StyledText {
+                                            width: parent.width
+                                            text: "Max Resolution"
+                                            font.pixelSize: Theme.fontSizeSmall
+                                            font.weight: Font.Medium
+                                            color: Theme.surfaceText
+                                        }
+                                        Flow {
+                                            width: parent.width
+                                            spacing: Theme.spacingXS
+                                            Repeater {
+                                                model: [
+                                                    { label: "Inherit", value: "inherit" },
+                                                    { label: "720p", value: "1280" },
+                                                    { label: "1080p", value: "1920" },
+                                                    { label: "1440p", value: "2560" },
+                                                    { label: "4096", value: "4096" }
+                                                ]
+                                                delegate: DCommon.DButton {
+                                                    required property var modelData
+                                                    text: modelData.label
+                                                    variant: String(root.steamOptDraft.max_dimension || "inherit") === modelData.value ? "filled" : "outlined"
+                                                    buttonHeight: 26
+                                                    horizontalPadding: Theme.spacingS
+                                                    minimumWidth: 0
+                                                    onClicked: root.updateSteamOptDraft("max_dimension", modelData.value)
+                                                }
+                                            }
+                                        }
+
+                                        StyledText {
+                                            width: parent.width
+                                            text: "Max FPS"
+                                            font.pixelSize: Theme.fontSizeSmall
+                                            font.weight: Font.Medium
+                                            color: Theme.surfaceText
+                                        }
+                                        Flow {
+                                            width: parent.width
+                                            spacing: Theme.spacingXS
+                                            Repeater {
+                                                model: [
+                                                    { label: "Inherit", value: "inherit" },
+                                                    { label: "15", value: "15" },
+                                                    { label: "24", value: "24" },
+                                                    { label: "30", value: "30" },
+                                                    { label: "60", value: "60" }
+                                                ]
+                                                delegate: DCommon.DButton {
+                                                    required property var modelData
+                                                    text: modelData.label
+                                                    variant: String(root.steamOptDraft.fps || "inherit") === modelData.value ? "filled" : "outlined"
+                                                    buttonHeight: 26
+                                                    horizontalPadding: Theme.spacingS
+                                                    minimumWidth: 0
+                                                    onClicked: root.updateSteamOptDraft("fps", modelData.value)
+                                                }
+                                            }
+                                        }
+
+                                        StyledText {
+                                            width: parent.width
+                                            text: "Effect Limits"
+                                            font.pixelSize: Theme.fontSizeSmall
+                                            font.weight: Font.Medium
+                                            color: Theme.surfaceText
+                                        }
+                                        Flow {
+                                            width: parent.width
+                                            spacing: Theme.spacingXS
+                                            Repeater {
+                                                model: [
+                                                    { label: "Inherit", value: "inherit" },
+                                                    { label: "Low (4/12)", value: "low" },
+                                                    { label: "Balanced (8/24)", value: "balanced" },
+                                                    { label: "Unlimited", value: "unlimited" }
+                                                ]
+                                                delegate: DCommon.DButton {
+                                                    required property var modelData
+                                                    text: modelData.label
+                                                    variant: String(root.steamOptDraft.effect_preset || "inherit") === modelData.value ? "filled" : "outlined"
+                                                    buttonHeight: 26
+                                                    horizontalPadding: Theme.spacingS
+                                                    minimumWidth: 0
+                                                    onClicked: root.updateSteamOptDraft("effect_preset", modelData.value)
+                                                }
+                                            }
+                                        }
+
+                                        StyledText {
+                                            width: parent.width
+                                            text: "Particles"
+                                            font.pixelSize: Theme.fontSizeSmall
+                                            font.weight: Font.Medium
+                                            color: Theme.surfaceText
+                                        }
+                                        Flow {
+                                            width: parent.width
+                                            spacing: Theme.spacingXS
+                                            Repeater {
+                                                model: [
+                                                    { label: "Inherit", value: "inherit" },
+                                                    { label: "Allow", value: "false" },
+                                                    { label: "Disable", value: "true" }
+                                                ]
+                                                delegate: DCommon.DButton {
+                                                    required property var modelData
+                                                    text: modelData.label
+                                                    variant: String(root.steamOptDraft.disable_particles || "inherit") === modelData.value ? "filled" : "outlined"
+                                                    buttonHeight: 26
+                                                    horizontalPadding: Theme.spacingS
+                                                    minimumWidth: 0
+                                                    onClicked: root.updateSteamOptDraft("disable_particles", modelData.value)
+                                                }
+                                            }
+                                        }
+
+                                        StyledText {
+                                            width: parent.width
+                                            text: "Idle Pause"
+                                            font.pixelSize: Theme.fontSizeSmall
+                                            font.weight: Font.Medium
+                                            color: Theme.surfaceText
+                                        }
+                                        Flow {
+                                            width: parent.width
+                                            spacing: Theme.spacingXS
+                                            Repeater {
+                                                model: [
+                                                    { label: "Inherit", value: "inherit" },
+                                                    { label: "Off", value: "0" },
+                                                    { label: "30s", value: "30" },
+                                                    { label: "60s", value: "60" },
+                                                    { label: "120s", value: "120" },
+                                                    { label: "300s", value: "300" }
+                                                ]
+                                                delegate: DCommon.DButton {
+                                                    required property var modelData
+                                                    text: modelData.label
+                                                    variant: String(root.steamOptDraft.idle_seconds || "inherit") === modelData.value ? "filled" : "outlined"
+                                                    buttonHeight: 26
+                                                    horizontalPadding: Theme.spacingS
+                                                    minimumWidth: 0
+                                                    onClicked: root.updateSteamOptDraft("idle_seconds", modelData.value)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                Row {
+                                    id: optFooterRow
+                                    width: parent.width
+                                    spacing: Theme.spacingS
+
+                                    DCommon.DButton {
+                                        width: Math.floor((parent.width - Theme.spacingS) * 0.6)
+                                        text: root.steamOptSaving ? "Saving..." : "Apply & Save"
+                                        iconName: "check"
+                                        variant: "filled"
+                                        buttonHeight: 32
+                                        enabled: !root.steamOptLoading && !root.steamOptSaving
+                                        onClicked: root.saveSteamOpt(false)
+                                    }
+
+                                    DCommon.DButton {
+                                        width: Math.floor((parent.width - Theme.spacingS) * 0.4)
+                                        text: "Reset"
+                                        iconName: "restart_alt"
+                                        variant: "outlined"
+                                        buttonHeight: 32
+                                        enabled: !root.steamOptLoading && !root.steamOptSaving && root.steamOptHasOverrides
+                                        onClicked: root.saveSteamOpt(true)
+                                    }
+                                }
+                            }
+                        }
                     }
 
                     // Detail Actions
@@ -3436,8 +3865,19 @@ DFloatingWindow {
                                 text: "Customize"
                                 iconName: "tune"
                                 variant: root.steamPropsOpen ? "filled" : "tonal"
-                                enabled: root.detailItem !== null && !root.steamDeleteBusy
+                                enabled: root.detailItem !== null && !root.steamDeleteBusy && (!root.steamPropsSaving || root.steamPropsOpen)
                                 onClicked: root.toggleSteamProperties(root.detailItem.id)
+                            }
+
+                            DCommon.DButton {
+                                visible: detailOverlay.isSteamDetail
+                                         && detailOverlay.steamDetailReady
+                                         && root.detailItem.we_type === "scene"
+                                text: "Optimize"
+                                iconName: "memory"
+                                variant: root.steamOptOpen ? "filled" : "tonal"
+                                enabled: root.detailItem !== null && !root.steamDeleteBusy && (!root.steamOptSaving || root.steamOptOpen)
+                                onClicked: root.toggleSteamOpt(root.detailItem.id)
                             }
 
                             DCommon.DButton {

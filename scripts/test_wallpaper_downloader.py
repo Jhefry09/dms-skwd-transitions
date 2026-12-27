@@ -571,9 +571,76 @@ class DownloadTests(unittest.TestCase):
             wd._resolve_dest_dir("file://evil.example/share")
         with self.assertRaises(wd.DownloaderError):
             wd._resolve_dest_dir("file:///tmp/bad%00dir")
-        default_dir = Path("~/Pictures/Wallpapers").expanduser().resolve()
-        self.assertEqual(wd._resolve_dest_dir(""), default_dir)
-        self.assertEqual(wd._resolve_dest_dir("file://"), default_dir)
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "home"
+            fake_home.mkdir()
+            missing_dirs = fake_home / ".config" / "user-dirs.dirs"
+            default_dir = (fake_home / "Pictures" / "Wallpapers").resolve()
+            self.assertEqual(
+                wd._resolve_dest_dir("", env={}, user_dirs_path=missing_dirs, home_dir=fake_home),
+                default_dir,
+            )
+            self.assertEqual(
+                wd._resolve_dest_dir("file://", env={}, user_dirs_path=missing_dirs, home_dir=fake_home),
+                default_dir,
+            )
+
+    def test_resolve_dest_dir_respects_xdg_pictures_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "home"
+            cfg_dir = fake_home / ".config"
+            cfg_dir.mkdir(parents=True)
+            user_dirs = cfg_dir / "user-dirs.dirs"
+            user_dirs.write_text(
+                '# comment\nXDG_PICTURES_DIR="$HOME/Imágenes"\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                wd._resolve_dest_dir("", env={}, user_dirs_path=user_dirs, home_dir=fake_home),
+                (fake_home / "Imágenes" / "Wallpapers").resolve(),
+            )
+            # Explicit env var wins over user-dirs.dirs.
+            self.assertEqual(
+                wd._resolve_dest_dir(
+                    "",
+                    env={"XDG_PICTURES_DIR": str(fake_home / "Fotos")},
+                    user_dirs_path=user_dirs,
+                    home_dir=fake_home,
+                ),
+                (fake_home / "Fotos" / "Wallpapers").resolve(),
+            )
+            # Disabled XDG dir pointing directly at $HOME falls back to ~/Pictures/Wallpapers.
+            user_dirs.write_text('XDG_PICTURES_DIR="$HOME"\n', encoding="utf-8")
+            self.assertEqual(
+                wd._resolve_dest_dir("", env={}, user_dirs_path=user_dirs, home_dir=fake_home),
+                (fake_home / "Pictures" / "Wallpapers").resolve(),
+            )
+
+    def test_steam_roots_include_snap_and_xdg_data_home(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "home"
+            custom_xdg = Path(tmp) / "xdg_data"
+            roots = wd._default_steam_roots(fake_home, env={"XDG_DATA_HOME": str(custom_xdg)})
+            self.assertIn(custom_xdg / "Steam", roots)
+            self.assertIn(fake_home / "snap" / "steam" / "common" / ".local" / "share" / "Steam", roots)
+            vdfs = wd._default_steam_vdf_paths(fake_home, env={"XDG_DATA_HOME": str(custom_xdg)})
+            self.assertIn(custom_xdg / "Steam" / "steamapps" / "libraryfolders.vdf", vdfs)
+            self.assertIn(
+                fake_home / "snap" / "steam" / "common" / ".local" / "share" / "Steam" / "steamapps" / "libraryfolders.vdf",
+                vdfs,
+            )
+
+    def test_find_terminal_command_ptyxis_and_xfce(self) -> None:
+        def make_which(target: str):
+            return lambda name: f"/usr/bin/{name}" if name == target else None
+
+        name, argv = wd._find_terminal_command("/usr/bin/steamcmd", "alice", which=make_which("ptyxis"))
+        self.assertEqual(name, "ptyxis")
+        self.assertEqual(argv, ["/usr/bin/ptyxis", "--", "/usr/bin/steamcmd", "+login", "alice", "+quit"])
+
+        name, argv = wd._find_terminal_command("/usr/bin/steamcmd", "alice", which=make_which("xfce4-terminal"))
+        self.assertEqual(name, "xfce4-terminal")
+        self.assertEqual(argv, ["/usr/bin/xfce4-terminal", "-x", "/usr/bin/steamcmd", "+login", "alice", "+quit"])
 
     def test_magic_bytes_detection(self) -> None:
         self.assertEqual(wd.detect_media_extension(b"\xff\xd8\xff\xe0" + b"\x00" * 16, "image"), "jpg")
@@ -4354,6 +4421,1158 @@ class CodeRabbitAuditFixesTests(unittest.TestCase):
                 )
             finally:
                 sock_server.close()
+
+    def test_we_scene_opt_crud_and_cascade(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "data"
+            ws_dir = root / "workshop"
+            scene_dir = ws_dir / "3354366708"
+            scene_dir.mkdir(parents=True)
+            (scene_dir / "scene.pkg").write_bytes(b"x" * 2048)
+            (scene_dir / "project.json").write_text(
+                json.dumps({
+                    "title": "Test Scene",
+                    "type": "scene",
+                    "file": "scene.pkg",
+                    "general": {"properties": {"clock": {"type": "bool", "value": True}}},
+                }),
+                encoding="utf-8",
+            )
+
+            # Set per-scene override (fps=60, dim=2560, particles=False)
+            saved = wd.handle_we_scene_opt_set(
+                {
+                    "id": "3354366708",
+                    "overrides": {
+                        "max_dimension": 2560,
+                        "fps": 60,
+                        "effect_preset": "unlimited",
+                        "disable_particles": False,
+                        "idle_seconds": 0,
+                    },
+                },
+                data_dir=data_dir,
+            )
+            self.assertFalse(saved["reset"])
+            self.assertEqual(saved["overrides"]["max_dimension"], 2560)
+            self.assertEqual(saved["overrides"]["fps"], 60)
+
+            # List reflects override, pkg size, and has_properties
+            listed = wd.handle_we_scene_opt_list(
+                {
+                    "workshop_dir": str(ws_dir),
+                    "scene_opt": {"max_dimension": 1920, "fps": 30, "effect_preset": "balanced", "idle_seconds": 60},
+                },
+                data_dir=data_dir,
+            )
+            self.assertEqual(listed["total"], 1)
+            self.assertEqual(listed["custom_count"], 1)
+            entry = listed["scenes"][0]
+            self.assertTrue(entry["has_opt_override"])
+            self.assertTrue(entry["has_properties"])
+            self.assertEqual(entry["pkg_size_bytes"], 2048)
+            self.assertEqual(entry["effective"]["max_dimension"], 2560)
+            self.assertEqual(entry["effective"]["fps"], 60)
+
+            # Power cap strictly caps per-scene overrides
+            capped = wd.resolve_effective_scene_opt(
+                {"max_dimension": 1920, "fps": 30, "effect_preset": "balanced", "idle_seconds": 60},
+                entry["overrides"],
+                {"max_dimension": 1280, "fps": 24, "effect_preset": "low", "disable_particles": True, "idle_seconds": 30},
+            )
+            self.assertEqual(capped["max_dimension"], 1280)
+            self.assertEqual(capped["fps"], 24)
+            self.assertEqual(capped["effect_preset"], "low")
+            self.assertTrue(capped["disable_particles"])
+            self.assertEqual(capped["idle_seconds"], 30)
+
+            # Reset removes override cleanly
+            reset_res = wd.handle_we_scene_opt_set({"id": "3354366708", "reset": True}, data_dir=data_dir)
+            self.assertTrue(reset_res["reset"])
+            self.assertEqual(wd.load_we_scene_opt(data_dir), {})
+
+    def _make_fake_drm_card(
+        self,
+        root: Path,
+        card_name: str,
+        *,
+        vendor_id: str,
+        driver: str,
+        boot_vga: bool = False,
+        on_root_bus: bool = True,
+    ) -> None:
+        if on_root_bus:
+            real_dev = root / "devices" / "pci0000:00" / f"0000:00:0{card_name[-1]}.0"
+        else:
+            real_dev = root / "devices" / "pci0000:00" / "0000:00:01.0" / f"0000:0{card_name[-1]}:00.0"
+        real_dev.mkdir(parents=True, exist_ok=True)
+        (real_dev / "vendor").write_text(f"{vendor_id}\n", encoding="utf-8")
+        (real_dev / "boot_vga").write_text("1\n" if boot_vga else "0\n", encoding="utf-8")
+        drv_dir = root / "drivers" / driver
+        drv_dir.mkdir(parents=True, exist_ok=True)
+        (real_dev / "driver").symlink_to(drv_dir)
+        drm_dir = root / "drm"
+        drm_dir.mkdir(parents=True, exist_ok=True)
+        card_dir = drm_dir / card_name
+        card_dir.mkdir(parents=True, exist_ok=True)
+        (card_dir / "device").symlink_to(real_dev)
+
+    def test_build_skwd_paper_env_modes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            icd_dir = root / "icd.d"
+            dri_dir = root / "dri"
+            icd_dir.mkdir()
+            dri_dir.mkdir()
+            intel_icd = icd_dir / "intel_icd.x86_64.json"
+            intel_hasvk_icd = icd_dir / "intel_hasvk_icd.x86_64.json"
+            nvidia_icd = icd_dir / "nvidia_icd.x86_64.json"
+            radeon_icd = icd_dir / "radeon_icd.x86_64.json"
+            lvp_icd = icd_dir / "lvp_icd.x86_64.json"
+            for f in (intel_icd, intel_hasvk_icd, nvidia_icd, radeon_icd, lvp_icd):
+                f.write_text("{}", encoding="utf-8")
+            (dri_dir / "iHD_drv_video.so").write_text("", encoding="utf-8")
+            (dri_dir / "radeonsi_drv_video.so").write_text("", encoding="utf-8")
+
+            # 1) Hybrid Intel iGPU + NVIDIA dGPU
+            self._make_fake_drm_card(root / "h_intel_nv", "card0", vendor_id="0x10de", driver="nvidia", on_root_bus=False)
+            self._make_fake_drm_card(root / "h_intel_nv", "card1", vendor_id="0x8086", driver="i915", boot_vga=True, on_root_bus=True)
+            base = {"PATH": "/usr/bin", "LIBVA_DRIVER_NAME": "nvidia"}
+            env_igpu, fp_igpu = wd.build_skwd_paper_env(
+                {"low_vram": True, "gpu_preference": "auto-igpu"},
+                base_env=base,
+                icd_dir=icd_dir,
+                drm_root=root / "h_intel_nv" / "drm",
+                dri_dirs=(dri_dir,),
+                arch="x86_64",
+            )
+            self.assertEqual(env_igpu["SKWD_PAPER_SCENE_MSAA"], "0")
+            self.assertEqual(env_igpu["SKWD_PAPER_TEX_MIPS"], "0")
+            expected_intel = f"{intel_icd}:{intel_hasvk_icd}"
+            self.assertEqual(env_igpu["VK_ICD_FILENAMES"], expected_intel)
+            self.assertEqual(env_igpu["VK_DRIVER_FILES"], expected_intel)
+            self.assertEqual(env_igpu["SKWD_VK_DEVICE"], "integrated")
+            self.assertEqual(env_igpu["LIBVA_DRIVER_NAME"], "iHD")
+
+            # Intel Gen7-8 fallback to i965 when iHD is absent.
+            dri_legacy = root / "dri_legacy"
+            dri_legacy.mkdir()
+            (dri_legacy / "i965_drv_video.so").write_text("", encoding="utf-8")
+            env_legacy, _ = wd.build_skwd_paper_env(
+                {"low_vram": False, "gpu_preference": "auto-igpu"},
+                base_env=base,
+                icd_dir=icd_dir,
+                drm_root=root / "h_intel_nv" / "drm",
+                dri_dirs=(dri_legacy,),
+                arch="x86_64",
+            )
+            self.assertEqual(env_legacy["LIBVA_DRIVER_NAME"], "i965")
+
+            # Discrete mode clears ICD overrides and conflicting iHD on NVIDIA dGPU.
+            env_disc, fp_disc = wd.build_skwd_paper_env(
+                {"low_vram": False, "gpu_preference": "discrete"},
+                base_env={"VK_ICD_FILENAMES": str(intel_icd), "SKWD_PAPER_SCENE_MSAA": "0", "LIBVA_DRIVER_NAME": "iHD"},
+                icd_dir=icd_dir,
+                drm_root=root / "h_intel_nv" / "drm",
+                dri_dirs=(dri_dir,),
+                arch="x86_64",
+            )
+            self.assertNotIn("SKWD_PAPER_SCENE_MSAA", env_disc)
+            self.assertNotIn("SKWD_PAPER_TEX_MIPS", env_disc)
+            self.assertNotIn("VK_ICD_FILENAMES", env_disc)
+            self.assertNotIn("LIBVA_DRIVER_NAME", env_disc)
+            self.assertEqual(env_disc["SKWD_VK_DEVICE"], "discrete")
+            self.assertNotEqual(fp_igpu, fp_disc)
+
+            # System mode leaves ICDs and LIBVA untouched and removes SKWD_VK_DEVICE.
+            env_sys, _ = wd.build_skwd_paper_env(
+                {"low_vram": False, "gpu_preference": "system"},
+                base_env={"SKWD_VK_DEVICE": "integrated", "VK_ICD_FILENAMES": str(nvidia_icd), "LIBVA_DRIVER_NAME": "nvidia"},
+                icd_dir=icd_dir,
+                drm_root=root / "h_intel_nv" / "drm",
+                dri_dirs=(dri_dir,),
+                arch="x86_64",
+            )
+            self.assertNotIn("SKWD_VK_DEVICE", env_sys)
+            self.assertEqual(env_sys["VK_ICD_FILENAMES"], str(nvidia_icd))
+            self.assertEqual(env_sys["LIBVA_DRIVER_NAME"], "nvidia")
+
+            # 2) Hybrid AMD iGPU + NVIDIA dGPU (even with intel_icd.x86_64.json present!)
+            self._make_fake_drm_card(root / "h_amd_nv", "card0", vendor_id="0x1002", driver="amdgpu", boot_vga=True, on_root_bus=True)
+            self._make_fake_drm_card(root / "h_amd_nv", "card1", vendor_id="0x10de", driver="nvidia", on_root_bus=False)
+            env_amd_nv, _ = wd.build_skwd_paper_env(
+                {"low_vram": True, "gpu_preference": "auto-igpu"},
+                base_env=base,
+                icd_dir=icd_dir,
+                drm_root=root / "h_amd_nv" / "drm",
+                dri_dirs=(dri_dir,),
+                arch="x86_64",
+            )
+            self.assertEqual(env_amd_nv["VK_ICD_FILENAMES"], str(radeon_icd))
+            self.assertEqual(env_amd_nv["VK_DRIVER_FILES"], str(radeon_icd))
+            self.assertEqual(env_amd_nv["SKWD_VK_DEVICE"], "integrated")
+            self.assertEqual(env_amd_nv["LIBVA_DRIVER_NAME"], "radeonsi")
+
+            # 3) Single AMD desktop WITH intel_icd.x86_64.json on disk
+            self._make_fake_drm_card(root / "single_amd", "card0", vendor_id="0x1002", driver="amdgpu", boot_vga=True, on_root_bus=False)
+            env_s_amd, _ = wd.build_skwd_paper_env(
+                {"low_vram": False, "gpu_preference": "auto-igpu"},
+                base_env={"LIBVA_DRIVER_NAME": "nvidia"},
+                icd_dir=icd_dir,
+                drm_root=root / "single_amd" / "drm",
+                dri_dirs=(dri_dir,),
+                arch="x86_64",
+            )
+            self.assertNotIn("VK_ICD_FILENAMES", env_s_amd)
+            self.assertNotIn("SKWD_VK_DEVICE", env_s_amd)
+            self.assertEqual(env_s_amd["LIBVA_DRIVER_NAME"], "radeonsi")
+
+            # 4) Single NVIDIA desktop WITH intel_icd.x86_64.json on disk
+            self._make_fake_drm_card(root / "single_nv", "card0", vendor_id="0x10de", driver="nvidia", boot_vga=True, on_root_bus=False)
+            env_s_nv, _ = wd.build_skwd_paper_env(
+                {"low_vram": False, "gpu_preference": "auto-igpu"},
+                base_env={"LIBVA_DRIVER_NAME": "iHD"},
+                icd_dir=icd_dir,
+                drm_root=root / "single_nv" / "drm",
+                dri_dirs=(dri_dir,),
+                arch="x86_64",
+            )
+            self.assertNotIn("VK_ICD_FILENAMES", env_s_nv)
+            self.assertNotIn("SKWD_VK_DEVICE", env_s_nv)
+            self.assertNotIn("LIBVA_DRIVER_NAME", env_s_nv)
+
+            # 5) Hybrid Intel iGPU + AMD dGPU
+            self._make_fake_drm_card(root / "h_intel_amd", "card0", vendor_id="0x8086", driver="xe", boot_vga=True, on_root_bus=True)
+            self._make_fake_drm_card(root / "h_intel_amd", "card1", vendor_id="0x1002", driver="amdgpu", on_root_bus=False)
+            gpus_ia = wd.discover_system_gpus(drm_root=root / "h_intel_amd" / "drm")
+            self.assertEqual([(g["vendor"], g["role"]) for g in gpus_ia], [("intel", "integrated"), ("amd", "discrete")])
+            env_ia, _ = wd.build_skwd_paper_env(
+                {"low_vram": False, "gpu_preference": "auto-igpu"},
+                base_env={},
+                icd_dir=icd_dir,
+                drm_root=root / "h_intel_amd" / "drm",
+                dri_dirs=(dri_dir,),
+                arch="x86_64",
+            )
+            self.assertEqual(env_ia["VK_ICD_FILENAMES"], expected_intel)
+            self.assertEqual(env_ia["SKWD_VK_DEVICE"], "integrated")
+
+            # 6) Dual-AMD hybrid
+            self._make_fake_drm_card(root / "h_dual_amd", "card0", vendor_id="0x1002", driver="amdgpu", boot_vga=False, on_root_bus=False)
+            self._make_fake_drm_card(root / "h_dual_amd", "card1", vendor_id="0x1002", driver="amdgpu", boot_vga=True, on_root_bus=True)
+            gpus_aa = wd.discover_system_gpus(drm_root=root / "h_dual_amd" / "drm")
+            self.assertEqual([(g["card"], g["role"]) for g in gpus_aa], [("card0", "discrete"), ("card1", "integrated")])
+
+            # 7) aarch64 / NixOS ICD directory filtering
+            nix_icd = root / "nixos_icd"
+            nix_icd.mkdir()
+            arm_pan = nix_icd / "panfrost_icd.aarch64.json"
+            x86_pan = nix_icd / "panfrost_icd.x86_64.json"
+            i686_pan = nix_icd / "panfrost_icd.i686.json"
+            for f in (arm_pan, x86_pan, i686_pan):
+                f.write_text("{}", encoding="utf-8")
+            icds_arm = wd.discover_vulkan_icds_for_vendors(["panfrost"], icd_dirs=(nix_icd,), arch="aarch64")
+            self.assertEqual(icds_arm, [str(arm_pan)])
+
+            # 8) describe_gpu_selection & handle_we_scene_opt_list include gpu_info
+            desc = wd.describe_gpu_selection(
+                "auto-igpu",
+                drm_root=root / "h_amd_nv" / "drm",
+                icd_dir=icd_dir,
+                dri_dirs=(dri_dir,),
+                arch="x86_64",
+            )
+            self.assertTrue(desc["is_hybrid"])
+            self.assertIn("AMD (integrated)", desc["summary"])
+            self.assertIn("NVIDIA (discrete)", desc["summary"])
+            self.assertIn("VAAPI: radeonsi", desc["effective_mode"])
+
+            res_list = wd.handle_we_scene_opt_list({"gpu_preference": "system"}, data_dir=root / "data")
+            self.assertIn("gpu_info", res_list)
+            self.assertIn("summary", res_list["gpu_info"])
+            self.assertIn("effective_mode", res_list["gpu_info"])
+
+    def test_we_control_reapply_active_merges_dual_monitor_scene_policies(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "data"
+            ws_dir = root / "workshop"
+            for sid in ("111111", "222222"):
+                sd = ws_dir / sid
+                sd.mkdir(parents=True)
+                (sd / "project.json").write_text(json.dumps({"title": f"S{sid}", "type": "scene", "file": "scene.json"}), encoding="utf-8")
+            wd.save_we_scene_opt("111111", {"max_dimension": 2560, "fps": 60, "effect_preset": "unlimited", "idle_seconds": 120}, data_dir=data_dir)
+            wd.save_we_scene_opt("222222", {"max_dimension": 1280, "fps": 24, "effect_preset": "low", "disable_particles": True, "idle_seconds": 30}, data_dir=data_dir)
+            sock_path = root / "paper.sock"
+            sock_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                sock_srv.bind(str(sock_path))
+                captured_manifest: dict[str, object] = {}
+                captured_env: dict[str, str] = {}
+                calls: list[list[str]] = []
+
+                def fake_run(argv: list[str], **kwargs):
+                    calls.append(argv)
+                    if len(argv) > 1 and argv[1] == "stop":
+                        sock_path.unlink(missing_ok=True)
+                        return _FakeCompletedProcess(0)
+                    if len(argv) > 1 and argv[1] == "status":
+                        return _FakeCompletedProcess(0, stdout=json.dumps({
+                            "result": {
+                                "assignments": [
+                                    {"outputs": ["HDMI-A-5"], "source": {"kind": "we", "path": str(ws_dir / "111111")}, "mute": True, "layer": "background"},
+                                    {"outputs": ["eDP-1"], "source": {"kind": "we", "path": str(ws_dir / "222222")}, "mute": True, "layer": "background"},
+                                ]
+                            }
+                        }))
+                    if len(argv) > 1 and argv[1] == "apply":
+                        captured_manifest.update(json.loads(kwargs["input"]))
+                        if "env" in kwargs and isinstance(kwargs["env"], dict):
+                            captured_env.update(kwargs["env"])
+                    return _FakeCompletedProcess(0)
+
+                with mock.patch.object(
+                    wd,
+                    "build_skwd_paper_env",
+                    return_value=(
+                        {
+                            "SKWD_PAPER_SCENE_MSAA": "0",
+                            "SKWD_PAPER_TEX_MIPS": "0",
+                            "LIBVA_DRIVER_NAME": "iHD",
+                        },
+                        "fake-igpu-lowvram",
+                    ),
+                ):
+                    res = wd.handle_we_control(
+                        {
+                            "command": "reapply_active",
+                            "workshop_dir": str(ws_dir),
+                            "scene_opt": {"max_dimension": 1920, "fps": 30, "effect_preset": "balanced", "idle_seconds": 60},
+                            "daemon_env": {"low_vram": True, "gpu_preference": "auto-igpu"},
+                        },
+                        data_dir=data_dir,
+                        which=lambda n: "/usr/bin/skwd-paper-v2" if n == "skwd-paper-v2" else None,
+                        run_cmd=fake_run,
+                        socket_path=str(sock_path),
+                        assets_dir="/tmp/assets",
+                    )
+                self.assertTrue(res["reapplied"])
+                self.assertTrue(res["daemon_restarted"])
+                self.assertTrue(captured_manifest["replace_all"])
+                pol = captured_manifest["policy"]
+                self.assertEqual(pol["output_fps"], {"HDMI-A-5": 60, "eDP-1": 24})
+                self.assertEqual(pol["scene"]["max_dimension"], 1280)
+                self.assertEqual(pol["scene"]["fps"], 24)
+                self.assertEqual(pol["scene"]["max_effect_chains"], 4)
+                self.assertEqual(pol["scene"]["max_effect_passes"], 12)
+                self.assertTrue(pol["scene"]["disable_particles"])
+                self.assertEqual(pol["idle_seconds"], 30)
+
+                # Default "unlimited" must omit chain/pass caps so bloom/combine passes are never truncated.
+                unlim_pol, _ = wd.merge_scene_policies(
+                    [wd.resolve_effective_scene_opt({}, None, None)],
+                    assets_dir="/tmp/assets",
+                )
+                self.assertNotIn("max_effect_chains", unlim_pol)
+                self.assertNotIn("max_effect_passes", unlim_pol)
+                self.assertEqual(captured_env.get("SKWD_PAPER_SCENE_MSAA"), "0")
+                self.assertEqual(captured_env.get("SKWD_PAPER_TEX_MIPS"), "0")
+                self.assertEqual(captured_env.get("LIBVA_DRIVER_NAME"), "iHD")
+                self.assertTrue(any(len(c) > 1 and c[1] == "stop" for c in calls))
+            finally:
+                sock_srv.close()
+
+    def test_video_bridge_prepare_and_cache_reuse(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "data"
+            video = root / "sample.mp4"
+            video.write_bytes(b"fake-video-data")
+            ffmpeg_calls: list[list[str]] = []
+
+            def fake_run(argv: list[str], **kwargs):
+                ffmpeg_calls.append(argv)
+                out_path = Path(argv[-1])
+                out_path.write_bytes(b"\xff\xd8\xff\xe0fakejpeg")
+                return _FakeCompletedProcess(0)
+
+            res1 = wd.prepare_video_bridge(
+                str(video),
+                data_dir=data_dir,
+                which=lambda n: "/usr/bin/ffmpeg" if n == "ffmpeg" else None,
+                run_cmd=fake_run,
+            )
+            self.assertEqual(res1["type"], "video_bridge")
+            self.assertFalse(res1["cached"])
+            self.assertTrue(Path(res1["bridge_path"]).is_file())
+            self.assertEqual(wd._extract_video_bridge_id_from_stem(Path(res1["bridge_path"]).stem), res1["video_id"])
+            self.assertEqual(len(ffmpeg_calls), 1)
+
+            # Second call hits cache without re-running ffmpeg
+            res2 = wd.prepare_video_bridge(
+                str(video),
+                data_dir=data_dir,
+                which=lambda n: "/usr/bin/ffmpeg" if n == "ffmpeg" else None,
+                run_cmd=fake_run,
+            )
+            self.assertTrue(res2["cached"])
+            self.assertEqual(res2["bridge_path"], res1["bridge_path"])
+            self.assertEqual(len(ffmpeg_calls), 1)
+
+    def test_we_control_apply_video_mixed_with_we_scene(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "data"
+            ws_dir = root / "workshop"
+            scene_dir = ws_dir / "3354366708"
+            scene_dir.mkdir(parents=True)
+            (scene_dir / "project.json").write_text(json.dumps({"title": "Scene", "type": "scene", "file": "scene.json"}), encoding="utf-8")
+            video = root / "clip.mp4"
+            video.write_bytes(b"video")
+
+            def fake_ffmpeg(argv: list[str], **kwargs):
+                Path(argv[-1]).write_bytes(b"\xff\xd8\xff\xe0jpg")
+                return _FakeCompletedProcess(0)
+
+            bridge = wd.prepare_video_bridge(
+                str(video),
+                data_dir=data_dir,
+                which=lambda n: "/usr/bin/ffmpeg" if n == "ffmpeg" else None,
+                run_cmd=fake_ffmpeg,
+            )
+            sock_path = root / "paper.sock"
+            sock_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            extra_socks: list[socket.socket] = []
+            try:
+                sock_srv.bind(str(sock_path))
+                manifests: list[dict[str, object]] = []
+                envs: list[dict[str, str]] = []
+                attempts = 0
+
+                def fake_run(argv: list[str], **kwargs):
+                    nonlocal attempts
+                    if len(argv) > 1 and argv[1] == "stop":
+                        sock_path.unlink(missing_ok=True)
+                        return _FakeCompletedProcess(0)
+                    if len(argv) > 1 and argv[1] == "status":
+                        return _FakeCompletedProcess(0, stdout=json.dumps({
+                            "result": {
+                                "assignments": [
+                                    {"outputs": ["HDMI-A-5"], "source": {"kind": "we", "path": str(scene_dir)}, "mute": True, "layer": "background"},
+                                ]
+                            }
+                        }))
+                    if len(argv) > 1 and argv[1] == "apply":
+                        attempts += 1
+                        manifests.append(json.loads(kwargs["input"]))
+                        if "env" in kwargs:
+                            envs.append(dict(kwargs["env"]))
+                        if not sock_path.exists():
+                            restarted_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                            restarted_srv.bind(str(sock_path))
+                            extra_socks.append(restarted_srv)
+                        if attempts == 1:
+                            return _FakeCompletedProcess(1, stderr="changing renderer policy requires replace_all")
+                    return _FakeCompletedProcess(0)
+
+                with mock.patch.object(
+                    wd,
+                    "build_skwd_paper_env",
+                    return_value=(
+                        {
+                            "SKWD_PAPER_SCENE_MSAA": "0",
+                            "SKWD_PAPER_TEX_MIPS": "0",
+                            "LIBVA_DRIVER_NAME": "iHD",
+                        },
+                        "fake-igpu-lowvram",
+                    ),
+                ):
+                    res = wd.handle_we_control(
+                        {
+                            "command": "apply_video",
+                            "output": "eDP-1",
+                            "video_id": bridge["video_id"],
+                            "workshop_dir": str(ws_dir),
+                            "layer": "background",
+                            "mute": True,
+                            "max_fps": 30,
+                            "idle_seconds": 60,
+                            "overview_live_blur": False,
+                            "surface_namespace": "skwd-paper",
+                            "surface_blur": 24,
+                            "daemon_env": {"low_vram": True, "gpu_preference": "auto-igpu"},
+                        },
+                        data_dir=data_dir,
+                        which=lambda n: "/usr/bin/skwd-paper-v2" if n == "skwd-paper-v2" else None,
+                        run_cmd=fake_run,
+                        socket_path=str(sock_path),
+                        assets_dir="/tmp/assets",
+                    )
+                self.assertTrue(res["applied"])
+                self.assertEqual(res["kind"], "video")
+                final_m = manifests[-1]
+                self.assertTrue(final_m["replace_all"])
+                self.assertEqual(len(final_m["assignments"]), 2)
+                self.assertEqual(final_m["policy"]["surface"], {"namespace": "skwd-paper", "blur": 0, "dim": 0})
+                self.assertEqual(final_m["policy"]["output_fps"]["eDP-1"], 30)
+                self.assertEqual(final_m["policy"]["scene"]["assets_dir"], "/tmp/assets")
+                self.assertEqual(envs[-1]["LIBVA_DRIVER_NAME"], "iHD")
+            finally:
+                for extra_srv in extra_socks:
+                    extra_srv.close()
+                sock_srv.close()
+
+    def test_list_static_wallpapers_excludes_videos_and_bridges(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "alpine.jpg").write_bytes(b"img")
+            (root / "sunset.webp").write_bytes(b"img")
+            (root / "clip.mp4").write_bytes(b"vid")
+            (root / "we-3354366708.png").write_bytes(b"bridge")
+            (root / "Anime [we-3135696887].jpg").write_bytes(b"bridge")
+            (root / "Loop [vid-abcdef123456].jpg").write_bytes(b"bridge")
+            (root / ".hidden.png").write_bytes(b"hidden")
+            sub = root / "sub"
+            sub.mkdir()
+            (sub / "forest.png").write_bytes(b"img")
+            (sub / "subclip.webm").write_bytes(b"vid")
+
+            res_flat = wd.handle_list_static_wallpapers({"folder": str(root), "recursive": False})
+            self.assertEqual(res_flat["count"], 2)
+            self.assertEqual(
+                [Path(p).name for p in res_flat["files"]],
+                ["alpine.jpg", "sunset.webp"],
+            )
+            self.assertEqual(
+                [(Path(e["path"]).name, e["is_static"]) for e in res_flat["entries"]],
+                [
+                    ("alpine.jpg", True),
+                    ("Anime [we-3135696887].jpg", False),
+                    ("clip.mp4", False),
+                    ("Loop [vid-abcdef123456].jpg", False),
+                    ("sunset.webp", True),
+                    ("we-3354366708.png", False),
+                ],
+            )
+
+            res_rec = wd.handle_list_static_wallpapers({"folder": str(root), "recursive": True})
+            self.assertEqual(res_rec["count"], 3)
+            self.assertEqual(
+                [Path(p).name for p in res_rec["files"]],
+                ["alpine.jpg", "forest.png", "sunset.webp"],
+            )
+            self.assertEqual(len(res_rec["entries"]), 8)
+
+    def test_we_control_aborts_restart_when_status_fails_on_env_change(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "data"
+            ws_dir = root / "workshop"
+            scene_dir = ws_dir / "3354366708"
+            scene_dir.mkdir(parents=True)
+            (scene_dir / "project.json").write_text(
+                json.dumps({"title": "Scene", "type": "scene", "file": "scene.json"}),
+                encoding="utf-8",
+            )
+            video = root / "clip.mp4"
+            video.write_bytes(b"video")
+
+            def fake_ffmpeg(argv: list[str], **kwargs):
+                Path(argv[-1]).write_bytes(b"\xff\xd8\xff\xe0jpg")
+                return _FakeCompletedProcess(0)
+
+            bridge = wd.prepare_video_bridge(
+                str(video),
+                data_dir=data_dir,
+                which=lambda n: "/usr/bin/ffmpeg" if n == "ffmpeg" else None,
+                run_cmd=fake_ffmpeg,
+            )
+            sock_path = root / "paper.sock"
+            for cmd_name, extra in (
+                ("apply", {"workshop_id": "3354366708", "workshop_dir": str(ws_dir)}),
+                ("apply_video", {"video_id": bridge["video_id"], "workshop_dir": str(ws_dir)}),
+            ):
+                sock_path.unlink(missing_ok=True)
+                sock_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                try:
+                    sock_srv.bind(str(sock_path))
+                    wd._save_skwd_paper_env_fingerprint("old-fp", data_dir=data_dir)
+                    fail_calls: list[list[str]] = []
+
+                    def fake_fail_run(argv: list[str], **kwargs):
+                        fail_calls.append(argv)
+                        if len(argv) > 1 and argv[1] == "status":
+                            return _FakeCompletedProcess(1, stderr="timeout")
+                        return _FakeCompletedProcess(0)
+
+                    with mock.patch.object(
+                        wd,
+                        "build_skwd_paper_env",
+                        return_value=({"SKWD_PAPER_SCENE_MSAA": "0"}, "new-fp"),
+                    ):
+                        res = wd.handle_we_control(
+                            {
+                                "command": cmd_name,
+                                "output": "eDP-1",
+                                "daemon_env": {"low_vram": True, "gpu_preference": "auto-igpu"},
+                                **extra,
+                            },
+                            data_dir=data_dir,
+                            which=lambda n: "/usr/bin/skwd-paper-v2" if n == "skwd-paper-v2" else None,
+                            run_cmd=fake_fail_run,
+                            socket_path=str(sock_path),
+                            assets_dir="/tmp/assets",
+                        )
+                    self.assertEqual(res["type"], "error")
+                    self.assertEqual(res["code"], "skwd_paper_status_failed")
+                    self.assertFalse(any(len(c) > 1 and c[1] in ("stop", "apply") for c in fail_calls))
+
+                    empty_calls: list[list[str]] = []
+
+                    def fake_empty_run(argv: list[str], **kwargs):
+                        empty_calls.append(argv)
+                        if len(argv) > 1 and argv[1] == "stop":
+                            sock_path.unlink(missing_ok=True)
+                            return _FakeCompletedProcess(0)
+                        if len(argv) > 1 and argv[1] == "status":
+                            return _FakeCompletedProcess(0, stdout=json.dumps({"result": {"assignments": []}}))
+                        return _FakeCompletedProcess(0)
+
+                    with mock.patch.object(
+                        wd,
+                        "build_skwd_paper_env",
+                        return_value=({"SKWD_PAPER_SCENE_MSAA": "0"}, "new-fp"),
+                    ):
+                        res_ok = wd.handle_we_control(
+                            {
+                                "command": cmd_name,
+                                "output": "eDP-1",
+                                "daemon_env": {"low_vram": True, "gpu_preference": "auto-igpu"},
+                                **extra,
+                            },
+                            data_dir=data_dir,
+                            which=lambda n: "/usr/bin/skwd-paper-v2" if n == "skwd-paper-v2" else None,
+                            run_cmd=fake_empty_run,
+                            socket_path=str(sock_path),
+                            assets_dir="/tmp/assets",
+                        )
+                    self.assertEqual(res_ok["type"], "done")
+                    self.assertTrue(res_ok["daemon_restarted"])
+                    self.assertTrue(any(len(c) > 1 and c[1] == "stop" for c in empty_calls))
+                    self.assertTrue(any(len(c) > 1 and c[1] == "apply" for c in empty_calls))
+                finally:
+                    sock_srv.close()
+
+    def test_we_control_reapply_active_clears_reset_properties(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "data"
+            ws_dir = root / "workshop"
+            ws_dir.mkdir(parents=True)
+            data_dir.mkdir(parents=True)
+            (data_dir / "we-properties.json").write_text(
+                json.dumps({"222222": {"speed": 0.5}}),
+                encoding="utf-8",
+            )
+            sock_path = root / "paper.sock"
+            sock_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                sock_srv.bind(str(sock_path))
+                captured_manifest: dict[str, object] = {}
+
+                def fake_run(argv: list[str], **kwargs):
+                    if len(argv) > 1 and argv[1] == "status":
+                        return _FakeCompletedProcess(
+                            0,
+                            stdout=json.dumps(
+                                {
+                                    "result": {
+                                        "assignments": [
+                                            {
+                                                "outputs": ["HDMI-A-5"],
+                                                "source": {
+                                                    "kind": "we",
+                                                    "path": str(ws_dir / "111111"),
+                                                    "properties": {"speed": 2},
+                                                },
+                                                "mute": True,
+                                                "layer": "background",
+                                            },
+                                            {
+                                                "outputs": ["eDP-1"],
+                                                "source": {
+                                                    "kind": "we",
+                                                    "path": str(ws_dir / "222222"),
+                                                    "properties": {"speed": 1},
+                                                },
+                                                "mute": True,
+                                                "layer": "background",
+                                            },
+                                        ]
+                                    }
+                                }
+                            ),
+                        )
+                    if len(argv) > 1 and argv[1] == "apply":
+                        captured_manifest.update(json.loads(kwargs["input"]))
+                    return _FakeCompletedProcess(0)
+
+                res = wd.handle_we_control(
+                    {"command": "reapply_active", "workshop_dir": str(ws_dir)},
+                    data_dir=data_dir,
+                    which=lambda n: "/usr/bin/skwd-paper-v2" if n == "skwd-paper-v2" else None,
+                    run_cmd=fake_run,
+                    socket_path=str(sock_path),
+                    assets_dir="/tmp/assets",
+                )
+                self.assertTrue(res["reapplied"])
+                assignments = captured_manifest["assignments"]
+                self.assertNotIn("properties", assignments[0]["source"])
+                self.assertEqual(assignments[1]["source"]["properties"], {"speed": 0.5})
+            finally:
+                sock_srv.close()
+
+    def test_video_bridge_resolve_and_missing_skwd_paper_fallback_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "data"
+            video = root / "clip.mp4"
+            video.write_bytes(b"video")
+
+            def fake_ffmpeg(argv: list[str], **kwargs):
+                Path(argv[-1]).write_bytes(b"\xff\xd8\xff\xe0jpg")
+                return _FakeCompletedProcess(0)
+
+            bridge = wd.prepare_video_bridge(
+                str(video),
+                data_dir=data_dir,
+                which=lambda n: "/usr/bin/ffmpeg" if n == "ffmpeg" else None,
+                run_cmd=fake_ffmpeg,
+            )
+            resolved = wd.handle_video_bridge_resolve(
+                {"video_id": bridge["video_id"]},
+                data_dir=data_dir,
+            )
+            self.assertEqual(resolved["type"], "video_bridge_resolved")
+            self.assertEqual(resolved["video_path"], str(video.resolve()))
+
+            with self.assertRaises(wd.DownloaderError):
+                wd.handle_video_bridge_resolve({"video_id": "deadbeef1234"}, data_dir=data_dir)
+
+            res = wd.handle_we_control(
+                {"command": "apply_video", "output": "eDP-1", "video_id": bridge["video_id"]},
+                data_dir=data_dir,
+                which=lambda _: None,
+            )
+            self.assertEqual(res["type"], "error")
+            self.assertEqual(res["code"], "skwd_paper_missing")
+            self.assertEqual(res["video_path"], str(video.resolve()))
+
+    def test_we_control_restart_failure_preserves_fingerprint_and_retries(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "data"
+            ws_dir = root / "workshop"
+            scene_dir = ws_dir / "3354366708"
+            scene_dir.mkdir(parents=True)
+            (scene_dir / "project.json").write_text(
+                json.dumps({"title": "Scene", "type": "scene", "file": "scene.json"}),
+                encoding="utf-8",
+            )
+            video = root / "clip.mp4"
+            video.write_bytes(b"video")
+
+            def fake_ffmpeg(argv: list[str], **kwargs):
+                Path(argv[-1]).write_bytes(b"\xff\xd8\xff\xe0jpg")
+                return _FakeCompletedProcess(0)
+
+            bridge = wd.prepare_video_bridge(
+                str(video),
+                data_dir=data_dir,
+                which=lambda n: "/usr/bin/ffmpeg" if n == "ffmpeg" else None,
+                run_cmd=fake_ffmpeg,
+            )
+            sock_path = root / "paper.sock"
+            status_payload = json.dumps({
+                "result": {
+                    "assignments": [
+                        {
+                            "outputs": ["HDMI-A-5"],
+                            "source": {"kind": "we", "path": str(scene_dir)},
+                            "mute": True,
+                            "layer": "background",
+                        }
+                    ]
+                }
+            })
+
+            for cmd_name, extra in (
+                ("apply", {"output": "eDP-1", "workshop_id": "3354366708", "workshop_dir": str(ws_dir)}),
+                ("apply_video", {"output": "eDP-1", "video_id": bridge["video_id"], "workshop_dir": str(ws_dir)}),
+                ("reapply_active", {"workshop_dir": str(ws_dir)}),
+            ):
+                sock_path.unlink(missing_ok=True)
+                sock_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                try:
+                    sock_srv.bind(str(sock_path))
+                    wd._save_skwd_paper_env_fingerprint("old-fp", data_dir=data_dir)
+                    fail_calls: list[list[str]] = []
+
+                    def fake_stop_fail(argv: list[str], **kwargs):
+                        fail_calls.append(argv)
+                        if len(argv) > 1 and argv[1] == "status":
+                            return _FakeCompletedProcess(0, stdout=status_payload)
+                        if len(argv) > 1 and argv[1] == "stop":
+                            return _FakeCompletedProcess(1, stderr="busy")
+                        return _FakeCompletedProcess(0)
+
+                    with (
+                        mock.patch.object(
+                            wd,
+                            "build_skwd_paper_env",
+                            return_value=({"SKWD_PAPER_SCENE_MSAA": "0"}, "new-fp"),
+                        ),
+                        mock.patch.object(wd.time, "sleep", return_value=None),
+                    ):
+                        res_fail = wd.handle_we_control(
+                            {
+                                "command": cmd_name,
+                                "daemon_env": {"low_vram": True, "gpu_preference": "auto-igpu"},
+                                **extra,
+                            },
+                            data_dir=data_dir,
+                            which=lambda n: "/usr/bin/skwd-paper-v2" if n == "skwd-paper-v2" else None,
+                            run_cmd=fake_stop_fail,
+                            socket_path=str(sock_path),
+                            assets_dir="/tmp/assets",
+                        )
+                    self.assertEqual(res_fail["type"], "error")
+                    self.assertEqual(res_fail["code"], "skwd_paper_restart_failed")
+                    self.assertFalse(any(len(c) > 1 and c[1] == "apply" for c in fail_calls))
+                    self.assertEqual(wd._load_skwd_paper_env_fingerprint(data_dir), "old-fp")
+
+                    retry_calls: list[list[str]] = []
+
+                    def fake_stop_ok(argv: list[str], **kwargs):
+                        retry_calls.append(argv)
+                        if len(argv) > 1 and argv[1] == "status":
+                            return _FakeCompletedProcess(0, stdout=status_payload)
+                        if len(argv) > 1 and argv[1] == "stop":
+                            sock_path.unlink(missing_ok=True)
+                            return _FakeCompletedProcess(0)
+                        return _FakeCompletedProcess(0)
+
+                    with (
+                        mock.patch.object(
+                            wd,
+                            "build_skwd_paper_env",
+                            return_value=({"SKWD_PAPER_SCENE_MSAA": "0"}, "new-fp"),
+                        ),
+                        mock.patch.object(wd.time, "sleep", return_value=None),
+                    ):
+                        res_ok = wd.handle_we_control(
+                            {
+                                "command": cmd_name,
+                                "daemon_env": {"low_vram": True, "gpu_preference": "auto-igpu"},
+                                **extra,
+                            },
+                            data_dir=data_dir,
+                            which=lambda n: "/usr/bin/skwd-paper-v2" if n == "skwd-paper-v2" else None,
+                            run_cmd=fake_stop_ok,
+                            socket_path=str(sock_path),
+                            assets_dir="/tmp/assets",
+                        )
+                    self.assertEqual(res_ok["type"], "done")
+                    self.assertTrue(res_ok["daemon_restarted"])
+                    self.assertTrue(any(len(c) > 1 and c[1] == "stop" for c in retry_calls))
+                    self.assertTrue(any(len(c) > 1 and c[1] == "apply" for c in retry_calls))
+                    self.assertEqual(wd._load_skwd_paper_env_fingerprint(data_dir), "new-fp")
+                finally:
+                    sock_srv.close()
+
+    def test_we_control_reapply_active_merges_video_idle_consistently(self) -> None:
+        self.assertEqual(wd._merge_idle_seconds(None, 45), 45)
+        self.assertEqual(wd._merge_idle_seconds(None, 0), 0)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "data"
+            ws_dir = root / "workshop"
+            scene_dir = ws_dir / "3354366708"
+            scene_dir.mkdir(parents=True)
+            (scene_dir / "project.json").write_text(
+                json.dumps({"title": "Scene", "type": "scene", "file": "scene.json"}),
+                encoding="utf-8",
+            )
+            video = root / "clip.mp4"
+            video.write_bytes(b"video")
+            sock_path = root / "paper.sock"
+            sock_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                sock_srv.bind(str(sock_path))
+                cases = (
+                    (0, 30, True, 30),
+                    (120, 30, True, 30),
+                    (120, 0, True, 120),
+                    (0, 0, True, 0),
+                    (120, 30, False, 120),
+                )
+                for scene_idle, video_idle, include_video, expected in cases:
+                    with self.subTest(
+                        scene_idle=scene_idle,
+                        video_idle=video_idle,
+                        include_video=include_video,
+                    ):
+                        assignments = [
+                            {
+                                "outputs": ["HDMI-A-5"],
+                                "source": {"kind": "we", "path": str(scene_dir)},
+                                "mute": True,
+                                "layer": "background",
+                            }
+                        ]
+                        if include_video:
+                            assignments.append(
+                                {
+                                    "outputs": ["eDP-1"],
+                                    "source": {"kind": "video", "path": str(video)},
+                                    "mute": True,
+                                    "layer": "background",
+                                }
+                            )
+                        captured_manifest: dict[str, object] = {}
+
+                        def fake_run(argv: list[str], **kwargs):
+                            if len(argv) > 1 and argv[1] == "status":
+                                return _FakeCompletedProcess(
+                                    0, stdout=json.dumps({"result": {"assignments": assignments}})
+                                )
+                            if len(argv) > 1 and argv[1] == "apply":
+                                captured_manifest.update(json.loads(kwargs["input"]))
+                            return _FakeCompletedProcess(0)
+
+                        res = wd.handle_we_control(
+                            {
+                                "command": "reapply_active",
+                                "workshop_dir": str(ws_dir),
+                                "scene_opt": {
+                                    "max_dimension": 1920,
+                                    "fps": 30,
+                                    "effect_preset": "unlimited",
+                                    "idle_seconds": scene_idle,
+                                },
+                                "video_idle_seconds": video_idle,
+                            },
+                            data_dir=data_dir,
+                            which=lambda n: "/usr/bin/skwd-paper-v2" if n == "skwd-paper-v2" else None,
+                            run_cmd=fake_run,
+                            socket_path=str(sock_path),
+                            assets_dir="/tmp/assets",
+                        )
+                        self.assertTrue(res["reapplied"])
+                        self.assertEqual(captured_manifest["policy"]["idle_seconds"], expected)
+            finally:
+                sock_srv.close()
+
+    def test_we_control_post_restart_apply_failure_restores_other_monitors(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "data"
+            ws_dir = root / "workshop"
+            scene_dir = ws_dir / "3354366708"
+            scene_dir.mkdir(parents=True)
+            (scene_dir / "project.json").write_text(
+                json.dumps({"title": "Scene", "type": "scene", "file": "scene.json"}),
+                encoding="utf-8",
+            )
+            video = root / "clip.mp4"
+            video.write_bytes(b"video")
+
+            def fake_ffmpeg(argv: list[str], **kwargs):
+                Path(argv[-1]).write_bytes(b"\xff\xd8\xff\xe0jpg")
+                return _FakeCompletedProcess(0)
+
+            bridge = wd.prepare_video_bridge(
+                str(video),
+                data_dir=data_dir,
+                which=lambda n: "/usr/bin/ffmpeg" if n == "ffmpeg" else None,
+                run_cmd=fake_ffmpeg,
+            )
+            sock_path = root / "paper.sock"
+            status_payload = json.dumps({
+                "result": {
+                    "assignments": [
+                        {
+                            "outputs": ["HDMI-A-5"],
+                            "source": {"kind": "we", "path": str(scene_dir)},
+                            "mute": True,
+                            "layer": "background",
+                        }
+                    ]
+                }
+            })
+
+            for cmd_name, extra in (
+                ("apply_video", {"output": "eDP-1", "video_id": bridge["video_id"], "workshop_dir": str(ws_dir), "max_fps": 30}),
+                ("apply", {"output": "eDP-1", "workshop_id": "3354366708", "workshop_dir": str(ws_dir), "scene_opt": {"max_dimension": 1920, "fps": 30, "effect_preset": "unlimited", "idle_seconds": 0}}),
+            ):
+                with self.subTest(cmd_name=cmd_name):
+                    sock_path.unlink(missing_ok=True)
+                    sock_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                    try:
+                        sock_srv.bind(str(sock_path))
+                        wd._save_skwd_paper_env_fingerprint("old-fp", data_dir=data_dir)
+                        apply_manifests: list[dict[str, object]] = []
+
+                        def fake_run(argv: list[str], **kwargs):
+                            if len(argv) > 1 and argv[1] == "status":
+                                return _FakeCompletedProcess(0, stdout=status_payload)
+                            if len(argv) > 1 and argv[1] == "stop":
+                                sock_path.unlink(missing_ok=True)
+                                return _FakeCompletedProcess(0)
+                            if len(argv) > 1 and argv[1] == "apply":
+                                manifest = json.loads(kwargs["input"])
+                                apply_manifests.append(manifest)
+                                if len(apply_manifests) == 1:
+                                    return _FakeCompletedProcess(1, stderr="target failed")
+                                return _FakeCompletedProcess(0)
+                            return _FakeCompletedProcess(0)
+
+                        with mock.patch.object(
+                            wd,
+                            "build_skwd_paper_env",
+                            return_value=({"SKWD_PAPER_SCENE_MSAA": "0"}, "new-fp"),
+                        ):
+                            res = wd.handle_we_control(
+                                {
+                                    "command": cmd_name,
+                                    "daemon_env": {"low_vram": True, "gpu_preference": "auto-igpu"},
+                                    **extra,
+                                },
+                                data_dir=data_dir,
+                                which=lambda n: "/usr/bin/skwd-paper-v2" if n == "skwd-paper-v2" else None,
+                                run_cmd=fake_run,
+                                socket_path=str(sock_path),
+                                assets_dir="/tmp/assets",
+                            )
+                        self.assertEqual(res["type"], "error")
+                        self.assertEqual(res["code"], "skwd_paper_apply_failed")
+                        self.assertTrue(res["daemon_restarted"])
+                        self.assertTrue(res["other_outputs_restored"])
+                        self.assertEqual(res["preserved_outputs"], ["HDMI-A-5"])
+                        self.assertEqual(len(apply_manifests), 2)
+                        rollback = apply_manifests[1]
+                        self.assertTrue(rollback["replace_all"])
+                        self.assertEqual(len(rollback["assignments"]), 1)
+                        self.assertEqual(rollback["assignments"][0]["outputs"], ["HDMI-A-5"])
+                        out_fps = (rollback.get("policy") or {}).get("output_fps") or {}
+                        self.assertNotIn("eDP-1", out_fps)
+                    finally:
+                        sock_srv.close()
+
+    def test_we_control_post_restart_apply_exception_restores_other_monitors(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "data"
+            ws_dir = root / "workshop"
+            scene_dir = ws_dir / "3354366708"
+            scene_dir.mkdir(parents=True)
+            (scene_dir / "project.json").write_text(
+                json.dumps({"title": "Scene", "type": "scene", "file": "scene.json"}),
+                encoding="utf-8",
+            )
+            video = root / "clip.mp4"
+            video.write_bytes(b"video")
+
+            def fake_ffmpeg(argv: list[str], **kwargs):
+                Path(argv[-1]).write_bytes(b"\xff\xd8\xff\xe0jpg")
+                return _FakeCompletedProcess(0)
+
+            bridge = wd.prepare_video_bridge(
+                str(video),
+                data_dir=data_dir,
+                which=lambda n: "/usr/bin/ffmpeg" if n == "ffmpeg" else None,
+                run_cmd=fake_ffmpeg,
+            )
+            sock_path = root / "paper.sock"
+            status_payload = json.dumps({
+                "result": {
+                    "assignments": [
+                        {
+                            "outputs": ["HDMI-A-5"],
+                            "source": {"kind": "we", "path": str(scene_dir)},
+                            "mute": True,
+                            "layer": "background",
+                        }
+                    ]
+                }
+            })
+
+            for cmd_name, extra, exc_factory in (
+                (
+                    "apply_video",
+                    {"output": "eDP-1", "video_id": bridge["video_id"], "workshop_dir": str(ws_dir), "max_fps": 30},
+                    lambda: subprocess.TimeoutExpired(cmd=["skwd-paper-v2", "apply"], timeout=20),
+                ),
+                (
+                    "apply",
+                    {"output": "eDP-1", "workshop_id": "3354366708", "workshop_dir": str(ws_dir), "scene_opt": {"max_dimension": 1920, "fps": 30, "effect_preset": "unlimited", "idle_seconds": 0}},
+                    lambda: OSError("spawn failed"),
+                ),
+            ):
+                with self.subTest(cmd_name=cmd_name):
+                    sock_path.unlink(missing_ok=True)
+                    sock_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                    try:
+                        sock_srv.bind(str(sock_path))
+                        wd._save_skwd_paper_env_fingerprint("old-fp", data_dir=data_dir)
+                        apply_manifests: list[dict[str, object]] = []
+
+                        def fake_run(argv: list[str], **kwargs):
+                            if len(argv) > 1 and argv[1] == "status":
+                                return _FakeCompletedProcess(0, stdout=status_payload)
+                            if len(argv) > 1 and argv[1] == "stop":
+                                sock_path.unlink(missing_ok=True)
+                                return _FakeCompletedProcess(0)
+                            if len(argv) > 1 and argv[1] == "apply":
+                                manifest = json.loads(kwargs["input"])
+                                apply_manifests.append(manifest)
+                                if len(apply_manifests) == 1:
+                                    raise exc_factory()
+                                return _FakeCompletedProcess(0)
+                            return _FakeCompletedProcess(0)
+
+                        with mock.patch.object(
+                            wd,
+                            "build_skwd_paper_env",
+                            return_value=({"SKWD_PAPER_SCENE_MSAA": "0"}, "new-fp"),
+                        ):
+                            res = wd.handle_we_control(
+                                {
+                                    "command": cmd_name,
+                                    "daemon_env": {"low_vram": True, "gpu_preference": "auto-igpu"},
+                                    **extra,
+                                },
+                                data_dir=data_dir,
+                                which=lambda n: "/usr/bin/skwd-paper-v2" if n == "skwd-paper-v2" else None,
+                                run_cmd=fake_run,
+                                socket_path=str(sock_path),
+                                assets_dir="/tmp/assets",
+                            )
+                        self.assertEqual(res["type"], "error")
+                        self.assertEqual(res["code"], "skwd_paper_apply_failed")
+                        self.assertTrue(res["daemon_restarted"])
+                        self.assertTrue(res["other_outputs_restored"])
+                        self.assertEqual(res["preserved_outputs"], ["HDMI-A-5"])
+                        self.assertEqual(len(apply_manifests), 2)
+                        rollback = apply_manifests[1]
+                        self.assertTrue(rollback["replace_all"])
+                        self.assertEqual(len(rollback["assignments"]), 1)
+                        self.assertEqual(rollback["assignments"][0]["outputs"], ["HDMI-A-5"])
+                        out_fps = (rollback.get("policy") or {}).get("output_fps") or {}
+                        self.assertNotIn("eDP-1", out_fps)
+                    finally:
+                        sock_srv.close()
 
 
 if __name__ == "__main__":
