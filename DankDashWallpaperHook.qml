@@ -10,9 +10,12 @@ Item {
     height: 0
 
     property bool hookEnabled: true
+    property bool buttonsEnabled: true
+    property var videoBridgeSourceById: ({})
     signal openDownloaderRequested(string screenName)
     signal openSettingsRequested
     signal wallpaperManagerOpened
+    signal resolveVideoBridgeRequested(string videoId)
 
     property var _injectedObjects: []
     property int _retryCount: 0
@@ -49,6 +52,33 @@ Item {
         } else {
             scheduleInspect();
         }
+    }
+
+    onButtonsEnabledChanged: {
+        if (!hookEnabled)
+            return;
+        cleanup();
+        scheduleInspect();
+    }
+
+    function stripFileScheme(path) {
+        if (!path)
+            return "";
+        const s = String(path);
+        return s.startsWith("file://") ? s.substring(7) : s;
+    }
+
+    function extractVideoBridgeId(path) {
+        let clean = stripFileScheme(path);
+        if (!clean)
+            return "";
+        try {
+            clean = decodeURIComponent(clean);
+        } catch (e) {
+        }
+        const match = clean.match(/(?:^|\/)(?:vid-([0-9a-f]{8,16})|.+ \[vid-([0-9a-f]{8,16})\])\.(?:jpg|jpeg|png|webp)$/i);
+        const id = match ? (match[1] || match[2] || "") : "";
+        return id ? id.toLowerCase() : "";
     }
 
     onDashPopoutChanged: {
@@ -290,9 +320,11 @@ Item {
         if (!match || !match.row)
             return false;
 
-        let hasDownload = !!rowHasInjectedChild(match.row, "_skwdDownloadInjected");
-        let hasSettings = !!rowHasInjectedChild(match.row, "_skwdSettingsInjected");
-        if (hasDownload && hasSettings)
+        const wantButtons = hookRoot.buttonsEnabled;
+        let hasDownload = !wantButtons || !!rowHasInjectedChild(match.row, "_skwdDownloadInjected");
+        let hasSettings = !wantButtons || !!rowHasInjectedChild(match.row, "_skwdSettingsInjected");
+        let hasVideoSync = !match.tabRoot || !!rowHasInjectedChild(match.tabRoot, "_skwdVideoSyncInjected");
+        if (hasDownload && hasSettings && hasVideoSync)
             return true;
 
         let iconSize = 18;
@@ -308,7 +340,7 @@ Item {
         const shortcutHost = match.tabRoot || match.row;
         let newlyAttached = false;
 
-        if (!hasDownload) {
+        if (wantButtons && !hasDownload) {
             const btn = buttonComp.createObject(match.row, {
                 iconSize: iconSize,
                 buttonSize: buttonSize,
@@ -336,7 +368,7 @@ Item {
             }
         }
 
-        if (!hasSettings) {
+        if (wantButtons && !hasSettings) {
             const settingsBtn = settingsButtonComp.createObject(match.row, {
                 iconSize: iconSize,
                 buttonSize: buttonSize,
@@ -364,9 +396,20 @@ Item {
             }
         }
 
+        if (!hasVideoSync && match.tabRoot) {
+            const syncObj = videoSyncComp.createObject(match.tabRoot, {
+                tabRoot: match.tabRoot
+            });
+            if (syncObj) {
+                trackInjected(syncObj);
+                hasVideoSync = true;
+                newlyAttached = true;
+            }
+        }
+
         if (newlyAttached)
             console.info("[SkwdTransitions] DankDash wallpaper hook attached (" + sourceKind + ")");
-        return hasDownload && hasSettings;
+        return hasDownload && hasSettings && hasVideoSync;
     }
 
     function tryInject() {
@@ -509,6 +552,7 @@ Item {
             sequence: "Ctrl+D"
             context: Qt.WindowShortcut
             enabled: hookRoot.hookEnabled
+                     && hookRoot.buttonsEnabled
                      && !!tabRoot
                      && tabRoot.visible
                      && !!tabRoot.active
@@ -548,6 +592,7 @@ Item {
             sequence: "Ctrl+S"
             context: Qt.WindowShortcut
             enabled: hookRoot.hookEnabled
+                     && hookRoot.buttonsEnabled
                      && !!tabRoot
                      && tabRoot.visible
                      && !!tabRoot.active
@@ -558,6 +603,183 @@ Item {
                          ? !(hookRoot.dashPopout && hookRoot.dashPopout.editMode)
                          : !(islandHost && islandHost.islandController && islandHost.islandController.editingActivity !== ""))
             onActivated: hookRoot.triggerOpenSettings(tabRoot, sourceKind, islandHost)
+        }
+    }
+
+    Component {
+        id: videoSyncComp
+
+        Item {
+            id: syncAgent
+            property bool _skwdVideoSyncInjected: true
+            property var tabRoot: null
+            property bool syncPending: false
+            property string lastSyncedBridgeKey: ""
+            property var _requestedResolveIds: ({})
+            visible: false
+            width: 0
+            height: 0
+
+            function activeBridgeId() {
+                if (!tabRoot || typeof SessionData === "undefined")
+                    return "";
+                let raw = "";
+                try {
+                    const scr = tabRoot.targetScreenName ? String(tabRoot.targetScreenName) : "";
+                    raw = (SessionData.perMonitorWallpaper && scr)
+                        ? (SessionData.getMonitorWallpaper(scr) || "")
+                        : (SessionData.wallpaperPath || "");
+                } catch (e) {
+                }
+                return hookRoot.extractVideoBridgeId(raw);
+            }
+
+            function requestSync(force) {
+                if (!syncAgent.activeBridgeId()) {
+                    syncPending = false;
+                    lastSyncedBridgeKey = "";
+                    return;
+                }
+                syncPending = true;
+                if (force)
+                    lastSyncedBridgeKey = "";
+                Qt.callLater(() => {
+                    if (syncAgent)
+                        syncAgent.applySync();
+                });
+            }
+
+            function applySync() {
+                if (!syncAgent || !tabRoot || !syncPending || !tabRoot.visible || !tabRoot.active)
+                    return;
+                if (tabRoot.searchQuery && String(tabRoot.searchQuery).trim() !== "") {
+                    syncPending = false;
+                    return;
+                }
+                const vidId = activeBridgeId();
+                if (!vidId) {
+                    syncPending = false;
+                    return;
+                }
+                const origPath = (hookRoot.videoBridgeSourceById && hookRoot.videoBridgeSourceById[vidId])
+                    ? String(hookRoot.videoBridgeSourceById[vidId])
+                    : "";
+                if (!origPath) {
+                    if (!_requestedResolveIds[vidId]) {
+                        const copy = Object.assign({}, _requestedResolveIds);
+                        copy[vidId] = true;
+                        _requestedResolveIds = copy;
+                        hookRoot.resolveVideoBridgeRequested(vidId);
+                    }
+                    return;
+                }
+                if (!tabRoot.useLibrary && tabRoot.wallpaperDir && String(tabRoot.wallpaperDir).indexOf("/video-bridges") >= 0) {
+                    const slashIdx = origPath.lastIndexOf("/");
+                    if (slashIdx > 0) {
+                        tabRoot.wallpaperDir = origPath.substring(0, slashIdx);
+                        return;
+                    }
+                }
+                const paths = tabRoot.filteredWallpaperPaths;
+                if (!paths || paths.length === 0)
+                    return;
+                let listedPath = origPath;
+                if (tabRoot.useLibrary && typeof WallpaperLibraryService !== "undefined" && typeof WallpaperLibraryService.listedPath === "function") {
+                    listedPath = WallpaperLibraryService.listedPath(origPath) || origPath;
+                }
+                let idx = paths.indexOf(listedPath);
+                if (idx < 0 && listedPath !== origPath)
+                    idx = paths.indexOf(origPath);
+                if (idx < 0) {
+                    const normTarget = hookRoot.stripFileScheme(origPath);
+                    for (let i = 0; i < paths.length; i++) {
+                        if (hookRoot.stripFileScheme(paths[i]) === normTarget) {
+                            idx = i;
+                            break;
+                        }
+                    }
+                }
+                if (idx < 0) {
+                    syncPending = false;
+                    return;
+                }
+                const syncKey = String(tabRoot.targetScreenName || "") + "|" + vidId + "|" + String(tabRoot.gridRevision || 0);
+                if (syncKey === lastSyncedBridgeKey) {
+                    syncPending = false;
+                    return;
+                }
+                lastSyncedBridgeKey = syncKey;
+                syncPending = false;
+                if (tabRoot.flatIndex !== idx) {
+                    const prevAnim = tabRoot.enableAnimation;
+                    tabRoot.enableAnimation = false;
+                    if (typeof tabRoot.selectFlat === "function") {
+                        tabRoot.selectFlat(idx);
+                    } else {
+                        const perPage = Math.max(1, Number(tabRoot.itemsPerPage) || 1);
+                        tabRoot.currentPage = Math.floor(idx / perPage);
+                        tabRoot.gridIndex = idx % perPage;
+                    }
+                    Qt.callLater(() => {
+                        if (!tabRoot)
+                            return;
+                        if (typeof tabRoot.revealSelection === "function")
+                            tabRoot.revealSelection();
+                        tabRoot.enableAnimation = prevAnim;
+                    });
+                } else if (typeof tabRoot.revealSelection === "function") {
+                    Qt.callLater(() => {
+                        if (tabRoot)
+                            tabRoot.revealSelection();
+                    });
+                }
+            }
+
+            Component.onCompleted: requestSync(true)
+
+            Connections {
+                target: syncAgent.tabRoot
+                ignoreUnknownSignals: true
+
+                function onVisibleChanged() {
+                    if (syncAgent.tabRoot && syncAgent.tabRoot.visible && syncAgent.tabRoot.active)
+                        syncAgent.requestSync(true);
+                }
+
+                function onActiveChanged() {
+                    if (syncAgent.tabRoot && syncAgent.tabRoot.visible && syncAgent.tabRoot.active)
+                        syncAgent.requestSync(true);
+                }
+
+                function onGridRevisionChanged() {
+                    if (syncAgent.syncPending) {
+                        syncAgent.requestSync(false);
+                    }
+                }
+
+                function onSessionWallpaperPathChanged() {
+                    if (syncAgent.tabRoot && syncAgent.tabRoot.visible && syncAgent.tabRoot.active)
+                        syncAgent.requestSync(true);
+                }
+
+                function onSessionMonitorWallpapersChanged() {
+                    if (syncAgent.tabRoot && syncAgent.tabRoot.visible && syncAgent.tabRoot.active)
+                        syncAgent.requestSync(true);
+                }
+
+                function onTargetScreenNameChanged() {
+                    if (syncAgent.tabRoot && syncAgent.tabRoot.visible && syncAgent.tabRoot.active)
+                        syncAgent.requestSync(true);
+                }
+            }
+
+            Connections {
+                target: hookRoot
+                function onVideoBridgeSourceByIdChanged() {
+                    if (syncAgent.syncPending)
+                        syncAgent.requestSync(false);
+                }
+            }
         }
     }
 }

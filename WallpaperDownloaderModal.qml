@@ -316,6 +316,7 @@ DFloatingWindow {
     property var steamOptDraft: ({})
     property bool steamOptHasOverrides: false
     property string steamOptError: ""
+    readonly property bool hasActiveBackgroundOps: downloadBusy || steamDeleteBusy || steamPropsSaving || steamOptSaving || steamPropsProc.running || steamOptProc.running
 
     readonly property var steamQuickColors: [
         "#ffffff", "#000000", "#ef4444", "#f97316",
@@ -1131,14 +1132,14 @@ DFloatingWindow {
         steamUnsubscribePromptId = "";
         steamPropsOpen = false;
         steamPropsLoading = false;
-        steamPropsSaving = false;
+        steamPropsSaving = steamPropsProc.running;
         steamPropsList = [];
         steamPropsDraft = ({});
         steamPropsHasOverrides = false;
         steamPropsError = "";
         steamOptOpen = false;
         steamOptLoading = false;
-        steamOptSaving = false;
+        steamOptSaving = steamOptProc.running;
         steamOptDraft = ({});
         steamOptHasOverrides = false;
         steamOptError = "";
@@ -1710,7 +1711,9 @@ DFloatingWindow {
                             root.steamPropsError = "";
                         } else if (data.type === "done" && data.action === "steam_properties_set") {
                             const targetId = String(data.id || "");
-                            root.steamPropsHasOverrides = !data.reset && Object.keys(data.properties || {}).length > 0;
+                            if (root.detailItem && String(root.detailItem.id || "") === targetId) {
+                                root.steamPropsHasOverrides = !data.reset && Object.keys(data.properties || {}).length > 0;
+                            }
                             root.statusBanner = data.reset ? "Scene properties reset to defaults" : "Scene properties saved";
                             root.weScenePropertiesUpdated(targetId);
                             if (data.reset) {
@@ -1792,16 +1795,19 @@ DFloatingWindow {
                             root.steamOptError = "";
                         } else if (data.type === "done" && data.action === "we_scene_opt_set") {
                             const targetId = String(data.id || "");
-                            root.steamOptHasOverrides = !data.reset && Object.keys(data.overrides || {}).length > 0;
+                            const isCurrentScene = !!root.detailItem && String(root.detailItem.id || "") === targetId;
                             root.statusBanner = data.reset ? "Scene optimization reset to global defaults" : "Scene optimization saved";
-                            if (data.reset) {
-                                root.steamOptDraft = {
-                                    max_dimension: "inherit",
-                                    fps: "inherit",
-                                    effect_preset: "inherit",
-                                    disable_particles: "inherit",
-                                    idle_seconds: "inherit"
-                                };
+                            if (isCurrentScene) {
+                                root.steamOptHasOverrides = !data.reset && Object.keys(data.overrides || {}).length > 0;
+                                if (data.reset) {
+                                    root.steamOptDraft = {
+                                        max_dimension: "inherit",
+                                        fps: "inherit",
+                                        effect_preset: "inherit",
+                                        disable_particles: "inherit",
+                                        idle_seconds: "inherit"
+                                    };
+                                }
                             }
                             root.weScenePropertiesUpdated(targetId);
                         }
@@ -3180,7 +3186,9 @@ DFloatingWindow {
 
                         Rectangle {
                             id: detailMediaBox
-                            width: root.steamPropsOpen ? Math.max(180, parent.width - propsPanel.width - Theme.spacingM) : parent.width
+                            width: root.steamPropsOpen
+                                ? Math.max(180, parent.width - propsPanel.width - Theme.spacingM)
+                                : (root.steamOptOpen ? Math.max(180, parent.width - sceneOptPanel.width - Theme.spacingM) : parent.width)
                             height: parent.height
                             radius: Theme.cornerRadius
                             color: "#0b0d10"
