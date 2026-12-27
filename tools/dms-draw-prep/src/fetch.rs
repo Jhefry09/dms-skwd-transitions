@@ -8,10 +8,13 @@ use crate::cache;
 use crate::pack;
 
 const SYSTEM_MODELS_DIR: &str = "/usr/share/skwd-deck/models/drawing";
-const RUNTIME_CANDIDATES: [&str; 3] = [
+const RUNTIME_CANDIDATES: [&str; 6] = [
     "/usr/share/skwd-lens/models/semantic/runtime/libonnxruntime.so.1.27.0",
     "/usr/lib64/libonnxruntime.so",
     "/usr/lib/libonnxruntime.so",
+    "/usr/lib/x86_64-linux-gnu/libonnxruntime.so",
+    "/usr/lib/aarch64-linux-gnu/libonnxruntime.so",
+    "/usr/local/lib/libonnxruntime.so",
 ];
 
 #[derive(Debug, Deserialize)]
