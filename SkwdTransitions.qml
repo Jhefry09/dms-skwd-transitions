@@ -611,6 +611,7 @@ PluginComponent {
         root._pendingPowerSkip = ({});
         root._powerSkipGuard = ({});
         root._deferredApplyQueue = root._deferredApplyQueue.filter(e => !e.powerRestoreKey);
+        root._videoResolveQueue = root._videoResolveQueue.filter(e => !e.powerRestoreKey);
         if (root._activeDeferredApply && root._activeDeferredApply.powerRestoreKey) {
             const cancelledScr = root._activeDeferredApply.screenName;
             root._activeDeferredApply = null;
@@ -633,15 +634,48 @@ PluginComponent {
                 if (!canRestoreWe && !canRestoreVideo)
                     continue;
                 const rawCur = SessionData.getMonitorWallpaper(scrName) || SessionData.wallpaperPath || "";
-                if (!rec.substitutedPath || rawCur === rec.substitutedPath) {
+                if (root.isSavedAnimatedStillActive(rawCur, rec)) {
                     restoredScreens[scrName] = true;
-                    root.enqueueDeferredApply({
-                        path: rec.originalPath,
-                        screenName: scrName,
-                        preserveCycling: true,
-                        bypassBridge: false,
-                        powerRestoreKey: scrName
-                    });
+                    const origVidId = (rec.kind === "video" && root.videoPlaybackBackend !== "skwd-paper")
+                        ? root.extractVideoBridgeId(rec.originalPath)
+                        : "";
+                    if (origVidId !== "") {
+                        const cachedOrig = root._videoBridgeSourceById[origVidId] || "";
+                        if (cachedOrig) {
+                            root.enqueueDeferredApply({
+                                path: cachedOrig,
+                                screenName: scrName,
+                                preserveCycling: true,
+                                bypassBridge: true,
+                                powerRestoreKey: scrName,
+                                expectedOriginalPath: rec.originalPath,
+                                requireNonSkwdBackend: true
+                            });
+                        } else {
+                            const nextResolve = root._videoResolveQueue.filter(e => e.powerRestoreKey !== scrName);
+                            nextResolve.push({
+                                screenName: scrName,
+                                videoId: origVidId,
+                                preserveCycling: true,
+                                markBridgeFailed: false,
+                                applyAfterResolve: true,
+                                powerRestoreKey: scrName,
+                                expectedOriginalPath: rec.originalPath,
+                                profileGen: root._powerProfileGen
+                            });
+                            root._videoResolveQueue = nextResolve;
+                            drainVideoResolveQueue();
+                        }
+                    } else {
+                        root.enqueueDeferredApply({
+                            path: rec.originalPath,
+                            screenName: scrName,
+                            preserveCycling: true,
+                            bypassBridge: false,
+                            powerRestoreKey: scrName,
+                            expectedOriginalPath: rec.originalPath
+                        });
+                    }
                 } else {
                     delete savedMap[scrName];
                     prunedAny = true;
@@ -668,6 +702,13 @@ PluginComponent {
                 && (Object.keys(root.activeWeMonitors).length > 0 || Object.keys(root.activeVideoMonitors).length > 0)) {
             reapplyActiveWeScenes();
         }
+    }
+
+    function isSavedAnimatedStillActive(rawCur, rec) {
+        if (!rec || !rec.originalPath || !rawCur)
+            return false;
+        const expected = rec.substitutedPath || rec.originalPath;
+        return rawCur === expected || root.stripFileScheme(rawCur) === root.stripFileScheme(expected);
     }
 
     function recordSavedAnimated(screenName, originalPath, substitutedPath, kind) {
@@ -1656,6 +1697,38 @@ PluginComponent {
                         root._videoBridgeSourceById = srcMap;
                         if (req.applyAfterResolve === false)
                             return;
+                        if (req.powerRestoreKey) {
+                            if (!root.enabled
+                                    || (req.profileGen !== undefined && req.profileGen !== root._powerProfileGen)
+                                    || root.videoPlaybackBackend === "skwd-paper"
+                                    || root.effectiveVideoPolicy !== "allow") {
+                                return;
+                            }
+                            const savedRec = root._savedAnimatedBeforePower[req.powerRestoreKey];
+                            if (!savedRec || savedRec.originalPath !== req.expectedOriginalPath)
+                                return;
+                            const liveCur = (typeof SessionData !== "undefined")
+                                ? (SessionData.getMonitorWallpaper(req.screenName) || SessionData.wallpaperPath || "")
+                                : "";
+                            if (!root.isSavedAnimatedStillActive(liveCur, savedRec)) {
+                                const copy = Object.assign({}, root._savedAnimatedBeforePower);
+                                if (copy[req.powerRestoreKey] && copy[req.powerRestoreKey].originalPath === req.expectedOriginalPath) {
+                                    delete copy[req.powerRestoreKey];
+                                    root._savedAnimatedBeforePower = copy;
+                                }
+                                return;
+                            }
+                            root.enqueueDeferredApply({
+                                path: vp,
+                                screenName: req.screenName,
+                                preserveCycling: !!req.preserveCycling,
+                                bypassBridge: true,
+                                powerRestoreKey: req.powerRestoreKey,
+                                expectedOriginalPath: req.expectedOriginalPath,
+                                requireNonSkwdBackend: true
+                            });
+                            return;
+                        }
                         if (!req.markBridgeFailed && root.videoPlaybackBackend === "skwd-paper")
                             return;
                         if (root.extractVideoBridgeId(root.resolveScreenWallpaper(req.screenName)) !== req.videoId)
@@ -3910,6 +3983,7 @@ PluginComponent {
             preserveCycling: !!entry.preserveCycling,
             bypassBridge: !!entry.bypassBridge,
             powerRestoreKey: entry.powerRestoreKey || "",
+            expectedOriginalPath: entry.expectedOriginalPath || "",
             expectedVideoBridgeId: String(entry.expectedVideoBridgeId || "").toLowerCase(),
             expectedWallpaperPath: entry.expectedWallpaperPath ? root.stripFileScheme(entry.expectedWallpaperPath) : "",
             requireNonSkwdBackend: !!entry.requireNonSkwdBackend
@@ -3930,14 +4004,22 @@ PluginComponent {
                 Qt.callLater(() => root.drainDeferredApplyQueue());
                 return;
             }
+            if (entry.expectedOriginalPath && rec.originalPath !== entry.expectedOriginalPath) {
+                Qt.callLater(() => root.drainDeferredApplyQueue());
+                return;
+            }
             const canRestoreWe = rec.kind === "we" && (root.effectiveWeScenePolicy === "allow" || root.effectiveWeScenePolicy === "optimize");
             const canRestoreVideo = rec.kind === "video" && root.effectiveVideoPolicy === "allow";
+            if ((!canRestoreWe && !canRestoreVideo) || (entry.requireNonSkwdBackend && root.videoPlaybackBackend === "skwd-paper")) {
+                Qt.callLater(() => root.drainDeferredApplyQueue());
+                return;
+            }
             const rawCur = (typeof SessionData !== "undefined")
                 ? (SessionData.getMonitorWallpaper(entry.screenName) || SessionData.wallpaperPath || "")
                 : "";
-            if ((!canRestoreWe && !canRestoreVideo) || (rec.substitutedPath && rawCur !== rec.substitutedPath)) {
-                if (rec.substitutedPath && rawCur !== rec.substitutedPath) {
-                    const copy = Object.assign({}, root._savedAnimatedBeforePower);
+            if (!root.isSavedAnimatedStillActive(rawCur, rec)) {
+                const copy = Object.assign({}, root._savedAnimatedBeforePower);
+                if (copy[entry.powerRestoreKey] && copy[entry.powerRestoreKey].originalPath === rec.originalPath) {
                     delete copy[entry.powerRestoreKey];
                     root._savedAnimatedBeforePower = copy;
                 }
@@ -4143,8 +4225,10 @@ PluginComponent {
             root._activeDeferredApply = null;
             if (doneEntry.powerRestoreKey && root._savedAnimatedBeforePower[doneEntry.powerRestoreKey]) {
                 const copy = Object.assign({}, root._savedAnimatedBeforePower);
-                delete copy[doneEntry.powerRestoreKey];
-                root._savedAnimatedBeforePower = copy;
+                if (!doneEntry.expectedOriginalPath || copy[doneEntry.powerRestoreKey].originalPath === doneEntry.expectedOriginalPath) {
+                    delete copy[doneEntry.powerRestoreKey];
+                    root._savedAnimatedBeforePower = copy;
+                }
             }
         }
         if (root._deferredApplyQueue.length > 0) {

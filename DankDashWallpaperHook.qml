@@ -656,7 +656,6 @@ Item {
                 if (!syncAgent || !tabRoot || !syncPending || !tabRoot.visible || !tabRoot.active)
                     return;
                 if (tabRoot.searchQuery && String(tabRoot.searchQuery).trim() !== "") {
-                    syncPending = false;
                     return;
                 }
                 const vidId = activeBridgeId();
@@ -676,9 +675,12 @@ Item {
                     }
                     return;
                 }
-                if (!tabRoot.useLibrary && tabRoot.wallpaperDir && String(tabRoot.wallpaperDir).indexOf("/video-bridges") >= 0) {
+                if (!tabRoot.useLibrary && tabRoot.wallpaperDir) {
+                    const normDir = hookRoot.stripFileScheme(tabRoot.wallpaperDir).replace(/\/+$/, "");
                     const slashIdx = origPath.lastIndexOf("/");
-                    if (slashIdx > 0) {
+                    const normOrigDir = slashIdx > 0 ? hookRoot.stripFileScheme(origPath.substring(0, slashIdx)).replace(/\/+$/, "") : "";
+                    const isBridgeDir = normDir.endsWith("/dms-skwd-transitions/video-bridges") || normDir.endsWith("/video-bridges");
+                    if (isBridgeDir && normOrigDir && normDir !== normOrigDir) {
                         tabRoot.wallpaperDir = origPath.substring(0, slashIdx);
                         return;
                     }
@@ -756,6 +758,13 @@ Item {
 
                 function onGridRevisionChanged() {
                     if (syncAgent.syncPending) {
+                        syncAgent.requestSync(false);
+                    }
+                }
+
+                function onSearchQueryChanged() {
+                    if (syncAgent.syncPending && syncAgent.tabRoot && syncAgent.tabRoot.visible && syncAgent.tabRoot.active
+                            && (!syncAgent.tabRoot.searchQuery || String(syncAgent.tabRoot.searchQuery).trim() === "")) {
                         syncAgent.requestSync(false);
                     }
                 }

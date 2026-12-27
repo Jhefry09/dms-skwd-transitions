@@ -5469,6 +5469,109 @@ class CodeRabbitAuditFixesTests(unittest.TestCase):
                     finally:
                         sock_srv.close()
 
+    def test_we_control_post_restart_apply_exception_restores_other_monitors(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "data"
+            ws_dir = root / "workshop"
+            scene_dir = ws_dir / "3354366708"
+            scene_dir.mkdir(parents=True)
+            (scene_dir / "project.json").write_text(
+                json.dumps({"title": "Scene", "type": "scene", "file": "scene.json"}),
+                encoding="utf-8",
+            )
+            video = root / "clip.mp4"
+            video.write_bytes(b"video")
+
+            def fake_ffmpeg(argv: list[str], **kwargs):
+                Path(argv[-1]).write_bytes(b"\xff\xd8\xff\xe0jpg")
+                return _FakeCompletedProcess(0)
+
+            bridge = wd.prepare_video_bridge(
+                str(video),
+                data_dir=data_dir,
+                which=lambda n: "/usr/bin/ffmpeg" if n == "ffmpeg" else None,
+                run_cmd=fake_ffmpeg,
+            )
+            sock_path = root / "paper.sock"
+            status_payload = json.dumps({
+                "result": {
+                    "assignments": [
+                        {
+                            "outputs": ["HDMI-A-5"],
+                            "source": {"kind": "we", "path": str(scene_dir)},
+                            "mute": True,
+                            "layer": "background",
+                        }
+                    ]
+                }
+            })
+
+            for cmd_name, extra, exc_factory in (
+                (
+                    "apply_video",
+                    {"output": "eDP-1", "video_id": bridge["video_id"], "workshop_dir": str(ws_dir), "max_fps": 30},
+                    lambda: subprocess.TimeoutExpired(cmd=["skwd-paper-v2", "apply"], timeout=20),
+                ),
+                (
+                    "apply",
+                    {"output": "eDP-1", "workshop_id": "3354366708", "workshop_dir": str(ws_dir), "scene_opt": {"max_dimension": 1920, "fps": 30, "effect_preset": "unlimited", "idle_seconds": 0}},
+                    lambda: OSError("spawn failed"),
+                ),
+            ):
+                with self.subTest(cmd_name=cmd_name):
+                    sock_path.unlink(missing_ok=True)
+                    sock_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                    try:
+                        sock_srv.bind(str(sock_path))
+                        wd._save_skwd_paper_env_fingerprint("old-fp", data_dir=data_dir)
+                        apply_manifests: list[dict[str, object]] = []
+
+                        def fake_run(argv: list[str], **kwargs):
+                            if len(argv) > 1 and argv[1] == "status":
+                                return _FakeCompletedProcess(0, stdout=status_payload)
+                            if len(argv) > 1 and argv[1] == "stop":
+                                sock_path.unlink(missing_ok=True)
+                                return _FakeCompletedProcess(0)
+                            if len(argv) > 1 and argv[1] == "apply":
+                                manifest = json.loads(kwargs["input"])
+                                apply_manifests.append(manifest)
+                                if len(apply_manifests) == 1:
+                                    raise exc_factory()
+                                return _FakeCompletedProcess(0)
+                            return _FakeCompletedProcess(0)
+
+                        with mock.patch.object(
+                            wd,
+                            "build_skwd_paper_env",
+                            return_value=({"SKWD_PAPER_SCENE_MSAA": "0"}, "new-fp"),
+                        ):
+                            res = wd.handle_we_control(
+                                {
+                                    "command": cmd_name,
+                                    "daemon_env": {"low_vram": True, "gpu_preference": "auto-igpu"},
+                                    **extra,
+                                },
+                                data_dir=data_dir,
+                                which=lambda n: "/usr/bin/skwd-paper-v2" if n == "skwd-paper-v2" else None,
+                                run_cmd=fake_run,
+                                socket_path=str(sock_path),
+                                assets_dir="/tmp/assets",
+                            )
+                        self.assertEqual(res["type"], "error")
+                        self.assertEqual(res["code"], "skwd_paper_apply_failed")
+                        self.assertTrue(res["daemon_restarted"])
+                        self.assertTrue(res["other_outputs_restored"])
+                        self.assertEqual(len(apply_manifests), 2)
+                        rollback = apply_manifests[1]
+                        self.assertTrue(rollback["replace_all"])
+                        self.assertEqual(len(rollback["assignments"]), 1)
+                        self.assertEqual(rollback["assignments"][0]["outputs"], ["HDMI-A-5"])
+                        out_fps = (rollback.get("policy") or {}).get("output_fps") or {}
+                        self.assertNotIn("eDP-1", out_fps)
+                    finally:
+                        sock_srv.close()
+
 
 if __name__ == "__main__":
     unittest.main()

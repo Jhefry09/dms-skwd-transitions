@@ -7235,7 +7235,15 @@ def handle_we_control(
             }
             if child_env is not None:
                 cmd_kwargs["env"] = child_env
-            proc = run_cmd([paper_bin, "apply", "--manifest", "-"], **cmd_kwargs)
+            try:
+                proc = run_cmd([paper_bin, "apply", "--manifest", "-"], **cmd_kwargs)
+            except (OSError, subprocess.SubprocessError) as exc:
+                proc = subprocess.CompletedProcess(
+                    args=[paper_bin, "apply", "--manifest", "-"],
+                    returncode=1,
+                    stdout="",
+                    stderr=str(exc),
+                )
             if proc.returncode != 0:
                 err_detail = (proc.stderr or proc.stdout or "").strip()[:300]
                 return {
@@ -7384,7 +7392,15 @@ def handle_we_control(
             }
             if child_env is not None:
                 cmd_kwargs["env"] = child_env
-            return run_cmd([paper_bin, "apply", "--manifest", "-"], **cmd_kwargs)
+            try:
+                return run_cmd([paper_bin, "apply", "--manifest", "-"], **cmd_kwargs)
+            except (OSError, subprocess.SubprocessError) as exc:
+                return subprocess.CompletedProcess(
+                    args=[paper_bin, "apply", "--manifest", "-"],
+                    returncode=1,
+                    stdout="",
+                    stderr=str(exc),
+                )
 
         with _locked_file(we_control_lock_path(data_dir)):
             daemon_restarted = False
@@ -7598,10 +7614,18 @@ def handle_we_control(
                 }
                 if child_env is not None:
                     cmd_kwargs["env"] = child_env
-                return run_cmd(
-                    [paper_bin, "apply", "--manifest", "-"],
-                    **cmd_kwargs,
-                )
+                try:
+                    return run_cmd(
+                        [paper_bin, "apply", "--manifest", "-"],
+                        **cmd_kwargs,
+                    )
+                except (OSError, subprocess.SubprocessError) as exc:
+                    return subprocess.CompletedProcess(
+                        args=[paper_bin, "apply", "--manifest", "-"],
+                        returncode=1,
+                        stdout="",
+                        stderr=str(exc),
+                    )
 
             argv = [
                 paper_bin,
@@ -7628,7 +7652,15 @@ def handle_we_control(
             }
             if child_env is not None:
                 cmd_kwargs["env"] = child_env
-            return run_cmd(argv, **cmd_kwargs)
+            try:
+                return run_cmd(argv, **cmd_kwargs)
+            except (OSError, subprocess.SubprocessError) as exc:
+                return subprocess.CompletedProcess(
+                    args=argv,
+                    returncode=1,
+                    stdout="",
+                    stderr=str(exc),
+                )
 
         with _locked_file(we_control_lock_path(data_dir)):
             daemon_restarted = False
