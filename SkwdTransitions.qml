@@ -1878,7 +1878,7 @@ PluginComponent {
                                 const legacyMaster = masterPath !== "" && currentPath === masterPath;
                                 const legacyAlias = legacyPath !== "" && currentPath === legacyPath;
                                 const knownSession = root.isSessionBridgePath(currentWp);
-                                if (knownSession)
+                                if (knownSession && root.extractVideoBridgeId(currentWp) === req.videoId)
                                     root.setCyclingFolderForVideoSource(vp, req.screenName);
                                 if (sessionPath !== ""
                                     && root.extractVideoBridgeId(currentWp) === req.videoId
