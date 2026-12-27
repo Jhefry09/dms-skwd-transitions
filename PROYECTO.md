@@ -1,5 +1,7 @@
 # DMS Plugin: Skwd Transitions & Native Drawing (Autonomous Edition)
 
+> **Nota histórica:** Esta es la especificación arquitectónica inicial (v0.1). El script Python `scripts/draw_extractor.py` mencionado abajo fue reemplazado por el CLI en Rust/ONNX `tools/dms-draw-prep/` y eliminado en el PR #1. Para la documentación actual, consulta [`README.md`](README.md).
+
 Plugin nativo para **DankMaterialShell (DMS)** que recrea y ejecuta las transiciones visuales avanzadas de shaders y el modo de **dibujo progresivo con tinta/IA** de forma 100% autónoma, sin depender de procesos o aplicaciones externas de fondo como `skwd-wall` o `skwd-walld`.
 
 ---

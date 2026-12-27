@@ -35,7 +35,7 @@ Then download and SHA-256 verify the model pack (~565 MB) either by clicking **D
 `fetch-models` pulls the 9 entries defined in [`models.lock.json`](models.lock.json) into `$XDG_DATA_HOME/dms-skwd-transitions/models` (default `~/.local/share/dms-skwd-transitions/models`):
 - **6 ONNX models** from upstream Hugging Face / GitHub (`character`, `depth`, `faces`, `heads`, `salient`, `subject`).
 - **3 self-hosted assets** from the [`models-v1`](https://github.com/Jhefry09/dms-skwd-transitions/releases/tag/models-v1) GitHub release (`lineart.onnx`, ONNX Runtime 1.27.0 `libonnxruntime.so`, and optional `libonnxruntime_providers_webgpu.so`).
-- If the optional WebGPU provider download fails, `fetch-models` falls back to CUDA/CPU. If the runtime download fails, it falls back only to a compatible system ONNX Runtime (API 27+) and never reuses corrupt local binaries.
+- If the optional WebGPU provider download fails, `fetch-models` falls back to CUDA/CPU. If the runtime download fails, it probes compatible system ONNX Runtime (API 27+) paths across standard Linux and Debian/Ubuntu multiarch locations (`/usr/lib64`, `/usr/lib`, `/usr/lib/x86_64-linux-gnu`, `/usr/lib/aarch64-linux-gnu`, `/usr/local/lib`), skipping unreadable candidates and never reusing corrupt local binaries.
 
 ---
 
@@ -77,7 +77,7 @@ Open the movable, resizable **Wallpaper Downloader** floating window from **DMS 
 Enable **Wallpaper Engine (Optional)** under **DMS Settings → Plugins → Skwd Transitions** to add a **Steam Workshop** tab (`appid=431960`) without replacing DMS's native wallpaper player.
 
 ### Hybrid Per-Monitor Playback
-- **Workshop Videos (`"type": "video"`):** Linked or copied using sanitized real titles from `project.json` as `<Title>.<ext>` (disambiguated as `<Title> (<id>).<ext>` on collision or if the title resembles a scene bridge tag, falling back to `steam-<id>.<ext>` only when empty), tracked in `$XDG_DATA_HOME/dms-skwd-transitions/we-index.json` with automatic migration of legacy `steam-<id>.<ext>` files, and played **natively by DMS** (`VideoWallpaperLayer.qml`). No external engine required.
+- **Workshop Videos (`"type": "video"`):** Linked or copied using sanitized real titles from `project.json` as `<Title>.<ext>` (disambiguated as `<Title> (<id>).<ext>` on collision or if the title resembles a scene bridge tag, falling back to `steam-<id>.<ext>` only when empty), tracked in `$XDG_DATA_HOME/dms-skwd-transitions/we-index.json` with automatic migration of legacy `steam-<id>.<ext>` files, and played **natively by DMS** by default (`VideoWallpaperLayer.qml`, no external engine required) — or optionally via `skwd-paper-v2` when `videoPlaybackBackend` is set to `"skwd-paper"` (see [Performance, Scene Optimization & Power Profiles](#performance-scene-optimization--power-profiles)).
 - **Workshop Scenes (`"type": "scene"`):** Captures a PNG preview bridge (`<Title> [we-<id>].png`, falling back to `<Title> [we-<id>].<ext>` or `we-<id>.<ext>` when untitled; tracked in `we-index.json` with legacy `we-<id>.png` migration) via `skwd-paper-v2 capture-scenes` (or the Workshop preview image if unavailable) so DMS keeps **Matugen** color theming and widescreen shader transitions intact. On Niri with the rule below, `skwd-paper` runs inside the backdrop (`namespace: "skwd-paper"`) while the transition window uses `dms:wallpaper-transition-stage` above the backdrop and below desktop widgets, allowing Scenes to preload right after frame 0 of the transition. Live overview blur on active Scenes uses Unix-socket `paper.surface.set` RPC (`blur: 24` / `0`) on Niri when `wePaperLayer` is `"background"` and both `blurOnOverview` and `SettingsData.blurWallpaperOnOverview` are enabled. Switching that monitor back to any image, video, or color—or disabling/unloading the plugin—automatically stops `skwd-paper` (0% external CPU/GPU when idle).
   ```kdl
   layer-rule {
@@ -85,7 +85,7 @@ Enable **Wallpaper Engine (Optional)** under **DMS Settings → Plugins → Skwd
       place-within-backdrop true
   }
   ```
-- **Scene Properties (`Customize`), Safe Delete & Assets Auto-Discovery:** Edit Workshop scene user properties directly in the downloader's **Customize** drawer (persisted in `$XDG_DATA_HOME/dms-skwd-transitions/we-properties.json` and reapplied live without modifying Workshop files). **Delete** stops active outputs and removes only plugin-managed bridges, copies, index entries, overrides, and SteamCMD downloads—native desktop Steam Workshop folders are never deleted (a reminder to unsubscribe in Steam is shown instead). Wallpaper Engine's shared `assets/shaders` directory is discovered automatically via `libraryfolders.vdf`, standard Steam roots, and `steamWorkshopDir`.
+- **Scene Properties (`Customize`), Optimization (`Optimize`), Safe Delete & Assets Auto-Discovery:** Edit Workshop scene user properties directly in the downloader's **Customize** drawer (persisted in `$XDG_DATA_HOME/dms-skwd-transitions/we-properties.json` and reapplied live without modifying Workshop files) and per-scene optimization overrides via **Optimize** (`$XDG_DATA_HOME/dms-skwd-transitions/we-scene-opt.json`). **Delete** stops active outputs and removes only plugin-managed bridges, copies, index entries, overrides, and SteamCMD downloads—native desktop Steam Workshop folders are never deleted (a reminder to unsubscribe in Steam is shown instead). Wallpaper Engine's shared `assets/shaders` directory is discovered automatically via `libraryfolders.vdf`, standard Steam roots, and `steamWorkshopDir`.
 - **Settings & defaults:** `weEnabled` (`false`, also gated by main `enabled`), `wePaperLayer` (`"background"` / `"bottom"`), `weMute` (`true`), `steamDownloadMode` (`"auto"` / `"steam-client"` / `"steamcmd"`), `steamApiKey`, `steamUsername`, and `steamWorkshopDir`.
 
 ### Download Modes
@@ -123,6 +123,36 @@ Configured from **DMS Settings → Plugins → Skwd Transitions → Video Optimi
 - **Hardware acceleration with safe fallback:** `"auto"` probes `h264_nvenc`, then `h264_vaapi` (discovering render nodes dynamically and setting Intel `LIBVA_DRIVER_NAME=iHD` or AMD `radeonsi` when needed on hybrid laptops), and finally CPU `libx264`.
 - **Steam Workshop & existing-library safety:** Transcodes always write to an exclusive temporary file in the destination folder and swap atomically via `os.replace()`. Original Steam Workshop files under `workshop/content/431960/` are never modified, and **Optimize Existing Videos** scans only top-level entries in the download folder without clobbering conflicting `.mp4` files.
 - **Requirement:** Install `ffmpeg` (includes `ffprobe`), e.g. `sudo dnf install ffmpeg` on Fedora/Nobara, `sudo pacman -S ffmpeg` on Arch Linux, or `sudo apt install ffmpeg` on Debian/Ubuntu. If `ffmpeg` is missing or errors during a download, the download still completes with the unoptimized video and shows a warning banner.
+
+---
+
+## Performance, Scene Optimization & Power Profiles
+
+### Idle VRAM, Overlay Unmap & Downloader Unload
+- **Lazy transition FBOs:** Offscreen transition textures and `ShaderEffectSource` FBOs are instantiated only while preparing/transitioning (`coverImage` stays synchronous for zero-flash transitions), and unused auxiliary FBOs (`srcDrawing`/`srcTiming`/`srcStudioEnv`) cap to `1x1`.
+- **Idle overlay unmapping:** `idleOverlayMode` (default `"unmap-on-animated"`; options `"mapped"`, `"unmap-on-animated"`, `"always-unmap"`) avoids compositing an extra full-screen RGBA layer over active videos or scenes.
+- **Downloader idle unload:** Under **Wallpaper Downloader**, `downloaderIdleUnloadMin` (default `5` min; options `0`/`1`/`3`/`5`/`10`/`15`/`30`/`-1`) unloads the modal UI and cached thumbnails after closing while preserving `searchQuery`, active source, and filters. Unloading is deferred while downloads, deletes, or scene saves are running.
+
+### Scene Optimization (Global + Per-Scene)
+Configured under **DMS Settings → Plugins → Skwd Transitions → Scene Optimization** and per-scene via **Optimize** in the downloader modal (overrides saved in `$XDG_DATA_HOME/dms-skwd-transitions/we-scene-opt.json`):
+- **Defaults:** `weSceneMaxDimension` (`1920`), `weSceneMaxFps` (`30`), `weSceneEffectLimit` (`"unlimited"`, with `"balanced"` and `"low"` presets), `weSceneDisableParticles` (`false`), `weIdlePauseSeconds` (`60`), `weLowVramMode` (`true` → `SKWD_PAPER_SCENE_MSAA=0`, `SKWD_PAPER_TEX_MIPS=0`), and `weGpuPreference` (`"auto-igpu"`).
+- **Multi-vendor GPU & multi-monitor rules:** Automatic sysfs GPU, Vulkan ICD, and VAAPI discovery isolates the detected Intel or AMD iGPU on hybrid laptops so dGPUs stay asleep, and uses the available GPU on single-GPU desktops. Per-monitor FPS and `project.json` properties stay independent; shared `policy.scene` limits merge conservatively across simultaneous scenes.
+
+### Optional `skwd-paper-v2` Video Playback Backend
+Under **Video Optimization**, switch `videoPlaybackBackend` (default `"dms"`) to `"skwd-paper"` to play `.mp4`/`.webm` wallpapers via Vulkan Video / VAAPI hardware decoding through static JPG bridges (`video-bridges/`, `video-bridge-index.json`) without DMS QtMultimedia double-rendering:
+- **Settings:** `videoPlaybackBackend` (`"dms"` / `"skwd-paper"`), `videoMaxFps` (`"30"`), `videoOverviewLiveBlur` (`false`), and `videoInterceptExternal` (`true`, automatically bridges raw videos chosen outside the downloader).
+- **Picker sync & safe fallback:** Syncs active bridged video selection in the **DankDash** wallpaper picker (`Ctrl+Super+S`) via [`DankDashWallpaperHook.qml`](DankDashWallpaperHook.qml), and falls back cleanly to native DMS playback if `skwd-paper-v2` is unavailable.
+
+### Reactive Power & Performance Profiles
+Driven reactively by `BatteryService` and `PowerProfileWatcher` (zero polling). Settings: `powerProfilesEnabled` (`true`), `powerProfileOverride` (`""`), and `powerRestoreWallpaperOnAC` (`true`). Profiles can be created, duplicated, reordered, edited, deleted, and reset in Settings.
+
+| Default Profile | Trigger | Video Policy | Scene Policy | Extras |
+| :--- | :--- | :--- | :--- | :--- |
+| **Power Saver (Battery)** | `battery` + `power-saver` | `skip` | `skip` | Lightweight `drawing-fallback` crossfade (`wp_crossfade.frag`), `autoProcessAI` paused, idle overlay unmapped |
+| **On Battery** | `battery` + `any` | `static-poster` | `optimize` (`1280px`, `24 fps`, no particles, `30s` idle) | `autoProcessAI` paused, `performance` shader quality (`0.5` scale) |
+| **Plugged In (Normal)** | `ac` + `any` | `allow` | `allow` | Inherits normal quality, scale, and transitions |
+
+- **Supported policies:** `allow`, `optimize` (scenes), `static-bridge` (scenes), `static-poster` (videos), and `skip` (switches to static wallpapers with anti-loop protection and optional automatic restore when AC reconnects).
 
 ---
 
@@ -165,7 +195,7 @@ dms-skwd-transitions/
 ├── plugin.json                    # DMS plugin manifest (id: dmsSkwdTransitions)
 ├── SkwdTransitions.qml            # Main daemon, shader coordinator & hybrid WE orchestrator
 ├── SkwdTransitionsSettings.qml    # Material 3 settings UI & optional AI / WE controls
-├── DankDashWallpaperHook.qml      # Runtime DankDash / Dank Island buttons & Ctrl+D / Ctrl+S hook
+├── DankDashWallpaperHook.qml      # Runtime DankDash / Dank Island buttons, Ctrl+D / Ctrl+S hook & video picker sync
 ├── WallpaperDownloaderModal.qml   # Movable floating browser for 6 sources + Steam Workshop
 ├── WallpaperVideoPreview.qml      # Lazy QtMultimedia muted preview with thumbnail fallback
 ├── models.lock.json               # Locked SHA-256 manifest for ONNX models & runtime
@@ -196,16 +226,6 @@ cargo test --manifest-path tools/dms-draw-prep/Cargo.toml
 - **Optional External Tools & Ecosystems:** **Valve** ([Steam Web API](https://steamcommunity.com/dev/apikey) and official [SteamCMD](https://developer.valvesoftware.com/wiki/SteamCMD)), **Wallpaper Engine** ([`wallpaperengine.io`](https://www.wallpaperengine.io/)), **FFmpeg / FFprobe** ([`ffmpeg.org`](https://ffmpeg.org/)), **ONNX Runtime** ([`microsoft/onnxruntime`](https://github.com/microsoft/onnxruntime)), and upstream ONNX vision models.
 
 See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for full license texts and detailed attributions.
-
----
-
-## Performance, Scene Optimization & Power Profiles
-
-- **Idle VRAM & Overlay Unmap:** Offscreen transition textures and `ShaderEffectSource` FBOs are instantiated only while preparing/transitioning (`coverImage` remains synchronous for zero-flash transitions). Unused auxiliary FBOs (`srcDrawing`/`srcTiming`/`srcStudioEnv`) cap to `1x1`. `Idle Overlay Surface` defaults to `Unmap on Animated Wallpapers` so no extra full-screen RGBA layer is composited over active videos or scenes.
-- **Downloader Idle Unload Timer:** Under **Wallpaper Downloader**, `Unload Downloader After Idle` (default `5 minutes`, options `0`/`1`/`3`/`5`/`10`/`15`/`30`/`-1`) frees the modal UI and cached thumbnails after closing while preserving `searchQuery`, active source, and filters. Unloading is deferred while downloads, deletes, or scene updates are busy.
-- **Scene Optimization (Global + Per-Scene):** Dedicated **Scene Optimization** section configures `skwd-paper-v2` global defaults (`max_dimension`, `fps`, effect chain/pass limits, `disable_particles`, `idle_seconds`, Low-VRAM `SKWD_PAPER_SCENE_MSAA=0`/`SKWD_PAPER_TEX_MIPS=0`, and automatic multi-vendor GPU/Vulkan ICD + VAAPI selection that isolates the detected Intel or AMD iGPU on hybrid systems to keep dGPUs asleep, and cleanly uses the available GPU on single-GPU desktops). Individual scenes can override settings in `we-scene-opt.json` (both in Settings and via **Optimize** in the Downloader modal). FPS and `project.json` properties stay independent per monitor; shared `policy.scene` limits merge conservatively across simultaneous dual-monitor scenes.
-- **Optional `skwd-paper-v2` Video Backend:** Under **Video Optimization**, switch `Video Playback Engine` to `skwd-paper-v2` to route `.mp4`/`.webm` wallpapers through Vulkan Video / VAAPI hardware decoding via a static JPG bridge (`video-bridges/`, `video-bridge-index.json`) so DMS does not double-render via QtMultimedia.
-- **Power & Performance Profiles:** Reactive detection via `BatteryService` and `PowerProfileWatcher` (zero polling). Includes editable, reorderable profiles (`Power Saver (Battery)`, `On Battery`, `Plugged In (Normal)` plus custom profiles). In `Power Saver (Battery)`, videos and WE scenes are skipped to static wallpapers (with anti-loop protection and optional automatic restore when AC reconnects), `autoProcessAI` is paused, the idle overlay is unmapped, and transitions use the lightweight uncached `drawing-fallback` crossfade (`wp_crossfade.frag`).
 
 ---
 
