@@ -1286,6 +1286,7 @@ PluginComponent {
             root._activeDeferredApply = null;
             root._videoBridgeExpectedPaths = ({});
             root._videoBridgeCleanupPending = false;
+            root._videoBridgeSessionChecked = ({});
             if (root._pendingApplyPath !== "" || root._waitingVideoPoster)
                 root.cancelPendingApply();
             root.bumpVideoBridgeGen("");

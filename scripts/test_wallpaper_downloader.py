@@ -6177,5 +6177,18 @@ class CodeRabbitAuditFixesTests(unittest.TestCase):
             self.assertFalse(alias.exists())
 
 
+class QmlLifecycleSourceTests(unittest.TestCase):
+    def test_disable_clears_video_bridge_session_marks(self) -> None:
+        qml_path = Path(__file__).resolve().parents[1] / "SkwdTransitions.qml"
+        text = qml_path.read_text(encoding="utf-8")
+        start = text.index("    onEnabledChanged: {")
+        end = text.index("    onWeEnabledChanged: {", start)
+        block = text[start:end]
+        disabled = block[block.index("        if (!enabled) {"):block.index("        } else {")]
+        reset = "root._videoBridgeSessionChecked = ({});"
+        self.assertIn(reset, disabled)
+        self.assertLess(disabled.index(reset), disabled.index('root.bumpVideoBridgeGen("")'))
+
+
 if __name__ == "__main__":
     unittest.main()
