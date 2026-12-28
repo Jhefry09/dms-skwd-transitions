@@ -3152,6 +3152,17 @@ def _file_identity(path: str | Path) -> str:
         return ""
 
 
+def _file_sha256(path: str | Path) -> str:
+    digest = hashlib.sha256()
+    try:
+        with Path(path).open("rb") as handle:
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(chunk)
+        return digest.hexdigest()
+    except OSError:
+        return ""
+
+
 def _same_file_content(first: Path, second: Path) -> bool:
     try:
         if os.path.samefile(first, second):
@@ -3173,6 +3184,13 @@ def _is_registered_session_path(
         if str(entry.get("session_path") or "") != target:
             continue
         identity = str(entry.get("session_identity") or "")
+        content_hash = str(entry.get("session_content_hash") or "")
+        if content_hash:
+            if _file_sha256(path) != content_hash:
+                return False
+            if identity:
+                return identity == _file_identity(path)
+            return True
         if identity:
             return identity == _file_identity(path)
         return _same_file_content(path, master_path)
@@ -3212,8 +3230,13 @@ def _video_bridge_session_path(
         if len(alias_name.encode("utf-8")) > 240:
             return master
         alias_path = source_dir / alias_name
-        if alias_path.exists() and not _is_registered_session_path(alias_path, Path(master), data_dir):
-            return master
+        if os.path.lexists(alias_path):
+            if alias_path.is_symlink() or not alias_path.is_file():
+                return master
+            if not _is_registered_session_path(alias_path, Path(master), data_dir):
+                return master
+            if _same_file_content(alias_path, Path(master)):
+                return str(alias_path)
         tmp_fd, tmp_name = tempfile.mkstemp(prefix=".dms-skwd-alias-", dir=str(source_dir))
         os.close(tmp_fd)
         tmp_path = Path(tmp_name)
@@ -3223,13 +3246,25 @@ def _video_bridge_session_path(
                 os.link(master, tmp_path)
             except OSError:
                 shutil.copy2(master, tmp_path)
-            os.replace(tmp_path, alias_path)
+            if os.path.lexists(alias_path):
+                if alias_path.is_symlink() or not alias_path.is_file():
+                    return master
+                if not _is_registered_session_path(alias_path, Path(master), data_dir):
+                    return master
+                if _same_file_content(alias_path, Path(master)):
+                    return str(alias_path)
+                os.replace(tmp_path, alias_path)
+            else:
+                try:
+                    os.link(tmp_path, alias_path)
+                except OSError:
+                    return master
+            return str(alias_path)
         finally:
             try:
                 tmp_path.unlink(missing_ok=True)
             except OSError:
                 pass
-        return str(alias_path)
     except (OSError, RuntimeError):
         return master
 
@@ -3249,7 +3284,7 @@ def cleanup_video_bridge_aliases(
         if not session_path or session_path in active:
             continue
         alias = Path(session_path)
-        if not alias.is_file():
+        if not alias.is_file() or alias.is_symlink():
             continue
         if alias.parent == bridges_dir:
             continue
@@ -3259,12 +3294,28 @@ def cleanup_video_bridge_aliases(
         if not source.is_file() or alias.parent != source.resolve().parent:
             continue
         identity = str(entry.get("session_identity") or "")
-        if identity:
+        content_hash = str(entry.get("session_content_hash") or "")
+        if content_hash:
+            if _file_sha256(alias) != content_hash:
+                continue
+            if identity and identity != _file_identity(alias):
+                continue
+        elif identity:
             if identity != _file_identity(alias):
                 continue
         elif not _same_file_content(alias, Path(str(entry.get("bridge_path") or ""))):
             continue
         try:
+            if alias.is_symlink():
+                continue
+            if content_hash:
+                if _file_sha256(alias) != content_hash:
+                    continue
+                if identity and _file_identity(alias) != identity:
+                    continue
+            elif identity:
+                if _file_identity(alias) != identity:
+                    continue
             alias.unlink()
             removed.append(session_path)
         except OSError:
@@ -3378,10 +3429,16 @@ def prepare_video_bridge(
             data_dir=data_dir,
         )
         session_identity = _file_identity(session_path)
-        if cached.get("session_path") != session_path or cached.get("session_identity") != session_identity:
+        session_content_hash = _file_sha256(session_path) if session_path else ""
+        if (
+            cached.get("session_path") != session_path
+            or cached.get("session_identity") != session_identity
+            or cached.get("session_content_hash") != session_content_hash
+        ):
             updated = dict(cached)
             updated["session_path"] = session_path
             updated["session_identity"] = session_identity
+            updated["session_content_hash"] = session_content_hash
             save_video_bridge_entry(video_id, updated, data_dir=data_dir)
         return {
             "type": "video_bridge",
@@ -3391,6 +3448,7 @@ def prepare_video_bridge(
             "session_path": session_path,
             "session_path_is_alias": bool(session_path and session_path != str(cached["bridge_path"])),
             "session_identity": session_identity,
+            "session_content_hash": session_content_hash,
             "master_bridge_dir": str(bridges_dir),
             "cached": True,
         }
@@ -3445,6 +3503,7 @@ def prepare_video_bridge(
 
     session_path = _video_bridge_session_path(real_path, str(bridge_path), data_dir=data_dir)
     session_identity = _file_identity(session_path)
+    session_content_hash = _file_sha256(session_path) if session_path else ""
     save_video_bridge_entry(
         video_id,
         {
@@ -3452,6 +3511,7 @@ def prepare_video_bridge(
             "bridge_path": str(bridge_path),
             "session_path": session_path,
             "session_identity": session_identity,
+            "session_content_hash": session_content_hash,
             "mtime_ns": st.st_mtime_ns,
             "size": st.st_size,
         },
@@ -3465,6 +3525,7 @@ def prepare_video_bridge(
         "session_path": session_path,
         "session_path_is_alias": bool(session_path and session_path != str(bridge_path)),
         "session_identity": session_identity,
+        "session_content_hash": session_content_hash,
         "master_bridge_dir": str(bridges_dir),
         "cached": False,
     }
@@ -3513,6 +3574,15 @@ def handle_video_bridge_resolve(
                     legacy_session_path = str(candidate)
         except OSError:
             pass
+    session_identity = _file_identity(session_path) if session_path else ""
+    session_content_hash = _file_sha256(session_path) if session_path else ""
+    if poster_available and isinstance(entry, dict):
+        updated = dict(entry)
+        updated["session_path"] = session_path
+        updated["session_identity"] = session_identity
+        updated["session_content_hash"] = session_content_hash
+        if updated != entry:
+            save_video_bridge_entry(video_id, updated, data_dir=data_dir)
     return {
         "type": "video_bridge_resolved",
         "video_id": video_id,
@@ -3522,7 +3592,8 @@ def handle_video_bridge_resolve(
         "poster_available": poster_available,
         "session_path": session_path,
         "session_path_is_alias": bool(session_path and session_path != bridge_path),
-        "session_identity": _file_identity(session_path) if session_path else "",
+        "session_identity": session_identity,
+        "session_content_hash": session_content_hash,
         "legacy_session_path": legacy_session_path,
     }
 
