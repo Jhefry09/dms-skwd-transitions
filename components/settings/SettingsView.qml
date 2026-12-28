@@ -80,8 +80,10 @@ QtObject {
 
     function updateSearch() {
         const terms = String(query || "").toLowerCase().trim().split(/\s+/).filter(term => term !== "");
-        if (terms.length > 0)
+        if (terms.length > 0) {
             revealAll = false;
+            litKey = "";
+        }
         const nextHits = {};
         const nextCounts = {};
         const nextFirsts = {};

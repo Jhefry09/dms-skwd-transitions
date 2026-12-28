@@ -47,7 +47,7 @@ Item {
 
     visible: matches || lit
     width: parent ? parent.width : 0
-    implicitHeight: matches ? contentColumn.implicitHeight : 0
+    implicitHeight: (matches || lit) ? contentColumn.implicitHeight : 0
     height: implicitHeight
 
     Rectangle {
