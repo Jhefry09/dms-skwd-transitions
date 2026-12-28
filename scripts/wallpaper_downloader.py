@@ -3205,6 +3205,22 @@ def _is_registered_session_path(
     return False
 
 
+def _classify_session_alias(
+    alias_path: Path,
+    master_path: Path,
+    data_dir: Path | None = None,
+) -> str:
+    if not os.path.lexists(alias_path):
+        return "create"
+    if alias_path.is_symlink() or not alias_path.is_file():
+        return "refuse"
+    if not _is_registered_session_path(alias_path, master_path, data_dir):
+        return "refuse"
+    if _same_file_content(alias_path, master_path):
+        return "reuse"
+    return "replace"
+
+
 def _video_bridge_session_path(
     video_path: str,
     bridge_path: str,
@@ -3238,13 +3254,11 @@ def _video_bridge_session_path(
         if len(alias_name.encode("utf-8")) > 240:
             return master
         alias_path = source_dir / alias_name
-        if os.path.lexists(alias_path):
-            if alias_path.is_symlink() or not alias_path.is_file():
-                return master
-            if not _is_registered_session_path(alias_path, Path(master), data_dir):
-                return master
-            if _same_file_content(alias_path, Path(master)):
-                return str(alias_path)
+        action = _classify_session_alias(alias_path, Path(master), data_dir)
+        if action == "reuse":
+            return str(alias_path)
+        if action == "refuse":
+            return master
         tmp_fd, tmp_name = tempfile.mkstemp(prefix=".dms-skwd-alias-", dir=str(source_dir))
         os.close(tmp_fd)
         tmp_path = Path(tmp_name)
@@ -3254,13 +3268,12 @@ def _video_bridge_session_path(
                 os.link(master, tmp_path)
             except OSError:
                 shutil.copy2(master, tmp_path)
-            if os.path.lexists(alias_path):
-                if alias_path.is_symlink() or not alias_path.is_file():
-                    return master
-                if not _is_registered_session_path(alias_path, Path(master), data_dir):
-                    return master
-                if _same_file_content(alias_path, Path(master)):
-                    return str(alias_path)
+            action = _classify_session_alias(alias_path, Path(master), data_dir)
+            if action == "reuse":
+                return str(alias_path)
+            if action == "refuse":
+                return master
+            if action == "replace":
                 os.replace(tmp_path, alias_path)
             else:
                 try:
@@ -3304,10 +3317,6 @@ def cleanup_video_bridge_aliases(
         if not _registered_session_entry_matches(entry, alias, Path(str(entry.get("bridge_path") or ""))):
             continue
         try:
-            if alias.is_symlink():
-                continue
-            if not _registered_session_entry_matches(entry, alias, Path(str(entry.get("bridge_path") or ""))):
-                continue
             alias.unlink()
             removed.append(session_path)
         except OSError:
@@ -3569,6 +3578,9 @@ def handle_video_bridge_resolve(
     session_identity = _file_identity(session_path) if session_path else ""
     session_content_hash = _file_sha256(session_path) if session_path else ""
     if poster_available and isinstance(entry, dict):
+        # _video_bridge_session_path validates an existing alias through
+        # _is_registered_session_path (identity + content hash). Persist the
+        # resulting session metadata so the next resolve can reuse it safely.
         updated = dict(entry)
         updated["session_path"] = session_path
         updated["session_identity"] = session_identity

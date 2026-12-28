@@ -5030,6 +5030,14 @@ class CodeRabbitAuditFixesTests(unittest.TestCase):
                 run_cmd=fake_run,
             )
             alias = Path(res["session_path"])
+            alias.unlink()
+            alias.write_bytes(Path(res["bridge_path"]).read_bytes())
+            index = wd.load_video_bridge_index(data_dir)
+            entry = dict(index[res["video_id"]])
+            entry["session_identity"] = wd._file_identity(alias)
+            entry["session_content_hash"] = wd._file_sha256(alias)
+            wd.save_video_bridge_entry(res["video_id"], entry, data_dir=data_dir)
+
             inode = alias.stat().st_ino
             with alias.open("ab") as handle:
                 handle.write(b"user edit")
@@ -5043,6 +5051,7 @@ class CodeRabbitAuditFixesTests(unittest.TestCase):
             self.assertTrue(alias.is_file())
             self.assertTrue(alias.read_bytes().endswith(b"user edit"))
 
+            alias.unlink()
             alias.write_bytes(Path(res["bridge_path"]).read_bytes())
             replaced = wd.cleanup_video_bridge_aliases(
                 ["/some/other/active/wallpaper.jpg"],
