@@ -1618,6 +1618,19 @@ PluginComponent {
             return;
         if (root._videoResolveQueue.some(e => e.videoId === cleanId && e.screenName === scr))
             return;
+        // Snapshot the exact selection and scope now; an omitted path is
+        // resolved from the current monitor/global state, never left implicit.
+        let requestPath = (expectedPath !== undefined) ? String(expectedPath) : "";
+        let requestPerMonitor = expectedPerMonitor;
+        if (typeof SessionData !== "undefined") {
+            if (requestPath === "") {
+                requestPath = scr
+                    ? (SessionData.getMonitorWallpaper(scr) || SessionData.wallpaperPath || "")
+                    : (SessionData.wallpaperPath || "");
+            }
+            if (requestPerMonitor === undefined)
+                requestPerMonitor = !!SessionData.perMonitorWallpaper;
+        }
         const nextQueue = root._videoResolveQueue.slice();
         nextQueue.push({
             screenName: scr,
@@ -1625,16 +1638,8 @@ PluginComponent {
             preserveCycling: true,
             markBridgeFailed: false,
             applyAfterResolve: false,
-            expectedPath: expectedPath !== undefined && expectedPath !== ""
-                ? stripFileScheme(expectedPath)
-                : ((typeof SessionData !== "undefined")
-                    ? stripFileScheme(scr
-                        ? (SessionData.getMonitorWallpaper(scr) || SessionData.wallpaperPath || "")
-                        : (SessionData.wallpaperPath || ""))
-                    : ""),
-            expectedPerMonitor: expectedPerMonitor !== undefined
-                ? !!expectedPerMonitor
-                : ((typeof SessionData !== "undefined") ? !!SessionData.perMonitorWallpaper : undefined)
+            expectedPath: stripFileScheme(requestPath),
+            expectedPerMonitor: requestPerMonitor
         });
         root._videoResolveQueue = nextQueue;
         drainVideoResolveQueue();
