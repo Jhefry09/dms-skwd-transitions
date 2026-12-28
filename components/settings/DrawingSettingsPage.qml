@@ -120,7 +120,7 @@ CategoryPage {
         Column {
             width: parent.width
             spacing: Theme.spacingM
-            visible: drawingPage.view.filtering || drawingPage.view.revealAll || settings.hasEffect("drawing") || autoProcessSetting.value
+            visible: drawingPage.view.filtering || drawingPage.view.revealSingle || settings.hasEffect("drawing") || autoProcessSetting.value
 
             StyledText {
                 width: parent.width

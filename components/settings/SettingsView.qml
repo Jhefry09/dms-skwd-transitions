@@ -9,7 +9,8 @@ QtObject {
     property string current: "general"
     property string query: ""
     property bool compact: false
-    property bool revealAll: false
+    // True after opening a search result: show only that result until navigation.
+    property bool revealSingle: false
     property string litKey: ""
     property int litCount: 0
 
@@ -46,7 +47,7 @@ QtObject {
             return;
         query = "";
         current = categoryId;
-        revealAll = !!key;
+        revealSingle = !!key;
         litKey = key || "";
         if (key)
             litCount++;
@@ -61,7 +62,7 @@ QtObject {
 
     function clearQuery() {
         query = "";
-        revealAll = false;
+        revealSingle = false;
         litKey = "";
     }
 
@@ -81,7 +82,7 @@ QtObject {
     function updateSearch() {
         const terms = String(query || "").toLowerCase().trim().split(/\s+/).filter(term => term !== "");
         if (terms.length > 0) {
-            revealAll = false;
+            revealSingle = false;
             litKey = "";
         }
         const nextHits = {};

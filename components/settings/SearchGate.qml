@@ -13,7 +13,7 @@ Item {
 
     readonly property bool matches: {
         if (!view.filtering)
-            return !view.revealAll;
+            return !view.revealSingle;
         for (let i = 0; i < settingKeys.length; i++) {
             if (view.hits[String(settingKeys[i])] === true)
                 return true;
@@ -32,7 +32,7 @@ Item {
     }
 
     function expandMatchedSection() {
-        if ((!view.filtering && !view.revealAll) || (!matches && !lit))
+        if ((!view.filtering && !view.revealSingle) || (!matches && !lit))
             return;
         for (let i = 0; i < contentColumn.children.length; i++) {
             const child = contentColumn.children[i];
