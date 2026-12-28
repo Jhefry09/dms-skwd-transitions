@@ -16,7 +16,111 @@ CategoryPage {
         Column {
             width: parent.width
             spacing: Theme.spacingM
-            visible: drawingPage.view.filtering || settings.hasEffect("drawing") || autoProcessSetting.value
+
+            Rectangle {
+                width: parent.width
+                implicitHeight: modelsCardCol.implicitHeight + Theme.spacingM * 2
+                radius: Theme.cornerRadius
+                color: Theme.cardSurface
+                border.width: 1
+                border.color: Theme.outlineMedium
+
+                Column {
+                    id: modelsCardCol
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.top: parent.top
+                    anchors.margins: Theme.spacingM
+                    spacing: Theme.spacingS
+
+                    StyledText {
+                        width: parent.width
+                        text: settings.packReady
+                              ? ("Model Pack: Ready (" + (settings.packSource === "system" ? "System /usr/share/skwd-deck" : "Local") + ")")
+                              : "Model Pack: Missing (~565 MB required for AI drawing prep)"
+                        font.pixelSize: Theme.fontSizeSmall
+                        font.weight: Font.Medium
+                        color: settings.packReady ? Theme.surfaceText : Theme.error
+                        wrapMode: Text.WordWrap
+                    }
+
+                    StyledText {
+                        width: parent.width
+                        visible: settings.packError !== "" && !settings.packReady
+                        text: settings.packError
+                        font.pixelSize: Theme.fontSizeSmall
+                        color: Theme.surfaceVariantText
+                        wrapMode: Text.WordWrap
+                    }
+
+                    DCommon.M3WaveProgress {
+                        width: parent.width
+                        height: Theme.spacingM
+                        visible: settings.packBusy
+                        value: settings.packProgress
+                        isPlaying: settings.packBusy
+                    }
+
+                    StyledText {
+                        width: parent.width
+                        visible: settings.packBusy || settings.packStageText !== ""
+                        text: settings.packStageText
+                        font.pixelSize: Theme.fontSizeSmall
+                        color: Theme.surfaceVariantText
+                        wrapMode: Text.WordWrap
+                    }
+
+                    Flow {
+                        width: parent.width
+                        spacing: Theme.spacingS
+
+                        DCommon.DButton {
+                            text: settings.packReady ? "Verify Models" : "Download Models"
+                            iconName: settings.packReady ? "verified" : "download"
+                            enabled: !settings.packBusy && !settings.workBusy
+                            onClicked: {
+                                settings.packBusy = true;
+                                settings.packProgress = 0.0;
+                                settings.packStageText = "Checking model pack...";
+                                settings.fetchProcess.command = [settings.prepBin, "fetch-models", "--lock", settings.lockFile];
+                                settings.fetchProcess.running = true;
+                            }
+                        }
+
+                        DCommon.DButton {
+                            text: "Cancel"
+                            iconName: "stop"
+                            variant: "tonal"
+                            danger: true
+                            visible: settings.packBusy
+                            onClicked: {
+                                settings.fetchProcess.running = false;
+                                settings.packBusy = false;
+                                settings.packStageText = "Download cancelled";
+                            }
+                        }
+                    }
+                }
+            }
+
+            SearchGate {
+                view: drawingPage.view
+                settingKeys: ["autoProcessAI"]
+
+                ToggleSetting {
+                    id: autoProcessSetting
+                    settingKey: "autoProcessAI"
+                    label: "Auto-Prepare New Wallpapers"
+                    description: "Prepares uncached wallpapers in the background when switched to."
+                    defaultValue: false
+                }
+            }
+        }
+
+        Column {
+            width: parent.width
+            spacing: Theme.spacingM
+            visible: drawingPage.view.filtering || drawingPage.view.revealAll || settings.hasEffect("drawing") || autoProcessSetting.value
 
             StyledText {
                 width: parent.width
@@ -281,7 +385,7 @@ CategoryPage {
 
             SearchGate {
                 view: drawingPage.view
-                settingKeys: ["drawingModelProfile"]
+                settingKeys: ["drawingModelProfile", "drawingChoreography"]
 
                 SelectionSetting {
                     id: profileSetting
@@ -369,111 +473,12 @@ CategoryPage {
                 }
             }
 
-            Rectangle {
-                width: parent.width
-                implicitHeight: modelsCardCol.implicitHeight + Theme.spacingM * 2
-                radius: Theme.cornerRadius
-                color: Theme.cardSurface
-                border.width: 1
-                border.color: Theme.outlineMedium
-
-                Column {
-                    id: modelsCardCol
-                    anchors.left: parent.left
-                    anchors.right: parent.right
-                    anchors.top: parent.top
-                    anchors.margins: Theme.spacingM
-                    spacing: Theme.spacingS
-
-                    StyledText {
-                        width: parent.width
-                        text: settings.packReady
-                              ? ("Model Pack: Ready (" + (settings.packSource === "system" ? "System /usr/share/skwd-deck" : "Local") + ")")
-                              : "Model Pack: Missing (~565 MB required for AI drawing prep)"
-                        font.pixelSize: Theme.fontSizeSmall
-                        font.weight: Font.Medium
-                        color: settings.packReady ? Theme.surfaceText : Theme.error
-                        wrapMode: Text.WordWrap
-                    }
-
-                    StyledText {
-                        width: parent.width
-                        visible: settings.packError !== "" && !settings.packReady
-                        text: settings.packError
-                        font.pixelSize: Theme.fontSizeSmall
-                        color: Theme.surfaceVariantText
-                        wrapMode: Text.WordWrap
-                    }
-
-                    DCommon.M3WaveProgress {
-                        width: parent.width
-                        height: Theme.spacingM
-                        visible: settings.packBusy
-                        value: settings.packProgress
-                        isPlaying: settings.packBusy
-                    }
-
-                    StyledText {
-                        width: parent.width
-                        visible: settings.packBusy || settings.packStageText !== ""
-                        text: settings.packStageText
-                        font.pixelSize: Theme.fontSizeSmall
-                        color: Theme.surfaceVariantText
-                        wrapMode: Text.WordWrap
-                    }
-
-                    Flow {
-                        width: parent.width
-                        spacing: Theme.spacingS
-
-                        DCommon.DButton {
-                            text: settings.packReady ? "Verify Models" : "Download Models"
-                            iconName: settings.packReady ? "verified" : "download"
-                            enabled: !settings.packBusy && !settings.workBusy
-                            onClicked: {
-                                settings.packBusy = true;
-                                settings.packProgress = 0.0;
-                                settings.packStageText = "Checking model pack...";
-                                settings.fetchProcess.command = [settings.prepBin, "fetch-models", "--lock", settings.lockFile];
-                                settings.fetchProcess.running = true;
-                            }
-                        }
-
-                        DCommon.DButton {
-                            text: "Cancel"
-                            iconName: "stop"
-                            variant: "tonal"
-                            danger: true
-                            visible: settings.packBusy
-                            onClicked: {
-                                settings.fetchProcess.running = false;
-                                settings.packBusy = false;
-                                settings.packStageText = "Download cancelled";
-                            }
-                        }
-                    }
-                }
-            }
-
             StyledText {
                 width: parent.width
                 text: "Wallpaper Preparation & Cache"
                 font.pixelSize: Theme.fontSizeMedium
                 font.weight: Font.Bold
                 color: Theme.surfaceText
-            }
-
-            SearchGate {
-                view: drawingPage.view
-                settingKeys: ["autoProcessAI"]
-
-                ToggleSetting {
-                    id: autoProcessSetting
-                    settingKey: "autoProcessAI"
-                    label: "Auto-Prepare New Wallpapers"
-                    description: "Prepares uncached wallpapers in the background when switched to."
-                    defaultValue: false
-                }
             }
 
             SearchGate {

@@ -13,7 +13,7 @@ Item {
 
     readonly property bool matches: {
         if (!view.filtering)
-            return true;
+            return !view.revealAll;
         for (let i = 0; i < settingKeys.length; i++) {
             if (view.hits[String(settingKeys[i])] === true)
                 return true;
@@ -22,7 +22,7 @@ Item {
     }
 
     readonly property bool lit: {
-        if (!view.filtering || view.litKey === "")
+        if (view.litKey === "")
             return false;
         for (let i = 0; i < settingKeys.length; i++) {
             if (String(settingKeys[i]) === view.litKey)
@@ -32,7 +32,7 @@ Item {
     }
 
     function expandMatchedSection() {
-        if (!matches || !view.filtering)
+        if ((!view.filtering && !view.revealAll) || (!matches && !lit))
             return;
         for (let i = 0; i < contentColumn.children.length; i++) {
             const child = contentColumn.children[i];
@@ -42,9 +42,10 @@ Item {
     }
 
     onMatchesChanged: expandMatchedSection()
+    onLitChanged: expandMatchedSection()
     Component.onCompleted: expandMatchedSection()
 
-    visible: matches
+    visible: matches || lit
     width: parent ? parent.width : 0
     implicitHeight: matches ? contentColumn.implicitHeight : 0
     height: implicitHeight
