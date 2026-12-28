@@ -3174,6 +3174,24 @@ def _same_file_content(first: Path, second: Path) -> bool:
         return False
 
 
+def _registered_session_entry_matches(
+    entry: dict[str, Any],
+    path: Path,
+    master_path: Path,
+) -> bool:
+    identity = str(entry.get("session_identity") or "")
+    content_hash = str(entry.get("session_content_hash") or "")
+    if content_hash:
+        if _file_sha256(path) != content_hash:
+            return False
+        if identity:
+            return identity == _file_identity(path)
+        return True
+    if identity:
+        return identity == _file_identity(path)
+    return _same_file_content(path, master_path)
+
+
 def _is_registered_session_path(
     path: Path,
     master_path: Path,
@@ -3183,17 +3201,7 @@ def _is_registered_session_path(
     for entry in load_video_bridge_index(data_dir).values():
         if str(entry.get("session_path") or "") != target:
             continue
-        identity = str(entry.get("session_identity") or "")
-        content_hash = str(entry.get("session_content_hash") or "")
-        if content_hash:
-            if _file_sha256(path) != content_hash:
-                return False
-            if identity:
-                return identity == _file_identity(path)
-            return True
-        if identity:
-            return identity == _file_identity(path)
-        return _same_file_content(path, master_path)
+        return _registered_session_entry_matches(entry, path, master_path)
     return False
 
 
@@ -3293,29 +3301,13 @@ def cleanup_video_bridge_aliases(
         source = Path(str(entry.get("video_path") or "")).expanduser()
         if not source.is_file() or alias.parent != source.resolve().parent:
             continue
-        identity = str(entry.get("session_identity") or "")
-        content_hash = str(entry.get("session_content_hash") or "")
-        if content_hash:
-            if _file_sha256(alias) != content_hash:
-                continue
-            if identity and identity != _file_identity(alias):
-                continue
-        elif identity:
-            if identity != _file_identity(alias):
-                continue
-        elif not _same_file_content(alias, Path(str(entry.get("bridge_path") or ""))):
+        if not _registered_session_entry_matches(entry, alias, Path(str(entry.get("bridge_path") or ""))):
             continue
         try:
             if alias.is_symlink():
                 continue
-            if content_hash:
-                if _file_sha256(alias) != content_hash:
-                    continue
-                if identity and _file_identity(alias) != identity:
-                    continue
-            elif identity:
-                if _file_identity(alias) != identity:
-                    continue
+            if not _registered_session_entry_matches(entry, alias, Path(str(entry.get("bridge_path") or ""))):
+                continue
             alias.unlink()
             removed.append(session_path)
         except OSError:
