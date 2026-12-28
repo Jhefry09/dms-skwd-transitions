@@ -4504,10 +4504,6 @@ PluginComponent {
 
         if (prevSeq > 0)
             root.releasePreCoverRequested(prevSeq);
-        if (!root.enabled) {
-            root.cancelPendingApply();
-            return;
-        }
         if (
             !root._applyBridgeBypass
             && root.videoPlaybackBackend === "skwd-paper"
