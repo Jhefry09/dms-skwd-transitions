@@ -3676,12 +3676,16 @@ def _apply_session_result(
     *,
     data_dir: Path | None = None,
     suppress_errors: bool = False,
+    source_metadata: dict[str, Any] | None = None,
 ) -> bool:
     if result.pending_blocked:
         return False
     if result.is_alias and not result.index_persisted:
         return False
     updated = dict(entry)
+    if source_metadata:
+        for key, value in source_metadata.items():
+            updated[key] = value
     updated["session_path"] = result.path
     if result.is_alias:
         updated["session_identity"] = result.identity
@@ -3748,9 +3752,21 @@ def prepare_video_bridge(
                 entry=latest,
             )
             latest = load_video_bridge_index(data_dir).get(video_id, latest)
-            persisted = _apply_session_result(video_id, latest, session, data_dir=data_dir)
+            persisted = _apply_session_result(
+                video_id,
+                latest,
+                session,
+                data_dir=data_dir,
+                suppress_errors=True,
+            )
+        if not persisted:
+            session = _master_session(
+                str(cached.get("bridge_path") or ""),
+                index_persisted=False,
+                warning=session.warning or "Failed to persist video bridge session metadata",
+            )
         index_persisted = bool(persisted and (session.index_persisted or not session.is_alias))
-        warning = "" if persisted else (session.warning or "Failed to persist video bridge session metadata")
+        warning = "" if persisted else session.warning
         return {
             "type": "video_bridge",
             "video_id": video_id,
@@ -3814,15 +3830,16 @@ def prepare_video_bridge(
         except OSError:
             pass
 
+    source_metadata = {
+        "video_path": real_path,
+        "bridge_path": str(bridge_path),
+        "mtime_ns": st.st_mtime_ns,
+        "size": st.st_size,
+    }
     with _video_bridge_session_transaction(video_id, data_dir):
         latest = load_video_bridge_index(data_dir).get(video_id)
         base_entry = dict(latest) if isinstance(latest, dict) else {}
-        base_entry.update({
-            "video_path": real_path,
-            "bridge_path": str(bridge_path),
-            "mtime_ns": st.st_mtime_ns,
-            "size": st.st_size,
-        })
+        base_entry.update(source_metadata)
         session = _video_bridge_session_path(
             real_path,
             str(bridge_path),
@@ -3831,11 +3848,14 @@ def prepare_video_bridge(
         )
         latest = load_video_bridge_index(data_dir).get(video_id)
         if not isinstance(latest, dict):
-            latest = dict(base_entry)
-        else:
-            for key in ("video_path", "bridge_path", "mtime_ns", "size"):
-                latest[key] = base_entry[key]
-        persisted = _apply_session_result(video_id, latest, session, data_dir=data_dir)
+            latest = {}
+        persisted = _apply_session_result(
+            video_id,
+            latest,
+            session,
+            data_dir=data_dir,
+            source_metadata=source_metadata,
+        )
     index_persisted = bool(persisted and (session.index_persisted or not session.is_alias))
     warning = "" if persisted else (session.warning or "Failed to persist video bridge session metadata")
     return {
