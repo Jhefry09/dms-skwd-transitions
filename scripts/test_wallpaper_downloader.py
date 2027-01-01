@@ -13,7 +13,10 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
+import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest import mock
 import urllib.error
@@ -4459,13 +4462,15 @@ class CodeRabbitAuditFixesTests(unittest.TestCase):
             self.assertEqual(saved["overrides"]["fps"], 60)
 
             # List reflects override, pkg size, and has_properties
-            listed = wd.handle_we_scene_opt_list(
-                {
-                    "workshop_dir": str(ws_dir),
-                    "scene_opt": {"max_dimension": 1920, "fps": 30, "effect_preset": "balanced", "idle_seconds": 60},
-                },
-                data_dir=data_dir,
-            )
+            with mock.patch.object(wd, "_default_steam_roots", return_value=[]), \
+                    mock.patch.object(wd, "_default_steam_vdf_paths", return_value=[]):
+                listed = wd.handle_we_scene_opt_list(
+                    {
+                        "workshop_dir": str(ws_dir),
+                        "scene_opt": {"max_dimension": 1920, "fps": 30, "effect_preset": "balanced", "idle_seconds": 60},
+                    },
+                    data_dir=data_dir,
+                )
             self.assertEqual(listed["total"], 1)
             self.assertEqual(listed["custom_count"], 1)
             entry = listed["scenes"][0]
@@ -4819,6 +4824,347 @@ class CodeRabbitAuditFixesTests(unittest.TestCase):
             self.assertTrue(res2["cached"])
             self.assertEqual(res2["bridge_path"], res1["bridge_path"])
             self.assertEqual(len(ffmpeg_calls), 1)
+
+    def test_video_bridge_session_path_uses_source_folder(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "data"
+            wallpapers = root / "wallpapers"
+            wallpapers.mkdir()
+            video = wallpapers / "clip.mp4"
+            video.write_bytes(b"video")
+
+            def fake_run(argv: list[str], **kwargs):
+                Path(argv[-1]).write_bytes(b"\xff\xd8\xff\xe0fakejpeg")
+                return _FakeCompletedProcess(0)
+
+            res = wd.prepare_video_bridge(
+                str(video),
+                data_dir=data_dir,
+                which=lambda n: "/usr/bin/ffmpeg" if n == "ffmpeg" else None,
+                run_cmd=fake_run,
+            )
+            session_path = Path(res["session_path"])
+            self.assertEqual(session_path.parent, wallpapers)
+            self.assertTrue(session_path.name.startswith(video.name + " [vid-"))
+            self.assertTrue(session_path.is_file())
+            self.assertEqual(session_path.read_bytes(), Path(res["bridge_path"]).read_bytes())
+            self.assertEqual(res["master_bridge_dir"], str(data_dir / "video-bridges"))
+            self.assertTrue(res["session_path_is_alias"])
+
+            cached = wd.prepare_video_bridge(
+                str(video),
+                data_dir=data_dir,
+                which=lambda n: "/usr/bin/ffmpeg" if n == "ffmpeg" else None,
+                run_cmd=fake_run,
+            )
+            self.assertTrue(cached["cached"])
+            self.assertEqual(cached["session_path"], res["session_path"])
+
+            resolved = wd.handle_video_bridge_resolve(
+                {"video_id": res["video_id"]},
+                data_dir=data_dir,
+            )
+            self.assertEqual(resolved["bridge_path"], res["bridge_path"])
+            self.assertEqual(resolved["session_path"], res["session_path"])
+            self.assertTrue(resolved["poster_available"])
+
+            listing = wd.handle_list_static_wallpapers(
+                {"folder": str(wallpapers), "recursive": True}
+            )
+            self.assertEqual(listing["count"], 0)
+
+    def test_video_bridge_resolve_requires_existing_poster(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "data"
+            wallpapers = root / "wallpapers"
+            wallpapers.mkdir()
+            video = wallpapers / "clip.mp4"
+            video.write_bytes(b"video")
+
+            def fake_run(argv: list[str], **kwargs):
+                Path(argv[-1]).write_bytes(b"\xff\xd8\xff\xe0fakejpeg")
+                return _FakeCompletedProcess(0)
+
+            res = wd.prepare_video_bridge(
+                str(video),
+                data_dir=data_dir,
+                which=lambda n: "/usr/bin/ffmpeg" if n == "ffmpeg" else None,
+                run_cmd=fake_run,
+            )
+            Path(res["bridge_path"]).unlink()
+
+            resolved = wd.handle_video_bridge_resolve(
+                {"video_id": res["video_id"]},
+                data_dir=data_dir,
+            )
+            self.assertFalse(resolved["poster_available"])
+            self.assertEqual(resolved["session_path"], "")
+
+    def test_video_bridge_cleanup_preserves_inactive_aliases(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "data"
+            wallpapers = root / "wallpapers"
+            wallpapers.mkdir()
+            video_a = wallpapers / "a.mp4"
+            video_b = wallpapers / "b.mp4"
+            video_a.write_bytes(b"a")
+            video_b.write_bytes(b"b")
+
+            def fake_run(argv: list[str], **kwargs):
+                Path(argv[-1]).write_bytes(b"\xff\xd8\xff\xe0fakejpeg")
+                return _FakeCompletedProcess(0)
+
+            res_a = wd.prepare_video_bridge(
+                str(video_a), data_dir=data_dir,
+                which=lambda n: "/usr/bin/ffmpeg" if n == "ffmpeg" else None,
+                run_cmd=fake_run,
+            )
+            res_b = wd.prepare_video_bridge(
+                str(video_b), data_dir=data_dir,
+                which=lambda n: "/usr/bin/ffmpeg" if n == "ffmpeg" else None,
+                run_cmd=fake_run,
+            )
+            self.assertTrue(Path(res_a["session_path"]).is_file())
+            self.assertTrue(Path(res_b["session_path"]).is_file())
+            self.assertTrue(res_a["session_identity"])
+
+            cleaned = wd.cleanup_video_bridge_aliases(
+                [res_b["session_path"]],
+                data_dir=data_dir,
+            )
+            self.assertEqual(cleaned["removed"], [])
+            self.assertIn(res_a["session_path"], cleaned["skipped"])
+            self.assertTrue(Path(res_a["session_path"]).is_file())
+            self.assertTrue(Path(res_b["session_path"]).is_file())
+
+    def test_video_bridge_cleanup_preserves_replaced_and_active_aliases(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "data"
+            wallpapers = root / "wallpapers"
+            wallpapers.mkdir()
+            video = wallpapers / "clip.mp4"
+            video.write_bytes(b"video")
+
+            def fake_run(argv: list[str], **kwargs):
+                Path(argv[-1]).write_bytes(b"\xff\xd8\xff\xe0fakejpeg")
+                return _FakeCompletedProcess(0)
+
+            res = wd.prepare_video_bridge(
+                str(video), data_dir=data_dir,
+                which=lambda n: "/usr/bin/ffmpeg" if n == "ffmpeg" else None,
+                run_cmd=fake_run,
+            )
+            alias = Path(res["session_path"])
+            alias.unlink()
+            alias.write_text("user replacement", encoding="utf-8")
+
+            cleaned = wd.cleanup_video_bridge_aliases(
+                ["/some/other/active/wallpaper.jpg"],
+                data_dir=data_dir,
+            )
+            self.assertEqual(cleaned["removed"], [])
+            self.assertEqual(alias.read_text(encoding="utf-8"), "user replacement")
+
+            video_b = wallpapers / "b.mp4"
+            video_b.write_bytes(b"b")
+            res_b = wd.prepare_video_bridge(
+                str(video_b), data_dir=data_dir,
+                which=lambda n: "/usr/bin/ffmpeg" if n == "ffmpeg" else None,
+                run_cmd=fake_run,
+            )
+            self.assertTrue(Path(res_b["session_path"]).is_file())
+
+            empty = wd.cleanup_video_bridge_aliases([], data_dir=data_dir)
+            self.assertEqual(empty["removed"], [])
+            self.assertTrue(alias.is_file())
+            self.assertTrue(Path(res_b["session_path"]).is_file())
+
+    def test_video_bridge_session_path_preserves_dangling_symlink(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "data"
+            wallpapers = root / "wallpapers"
+            wallpapers.mkdir()
+            video = wallpapers / "clip.mp4"
+            video.write_bytes(b"video")
+
+            def fake_run(argv: list[str], **kwargs):
+                Path(argv[-1]).write_bytes(b"\xff\xd8\xff\xe0fakejpeg")
+                return _FakeCompletedProcess(0)
+
+            res = wd.prepare_video_bridge(
+                str(video), data_dir=data_dir,
+                which=lambda n: "/usr/bin/ffmpeg" if n == "ffmpeg" else None,
+                run_cmd=fake_run,
+            )
+            alias = Path(res["session_path"])
+            alias.unlink()
+            alias.symlink_to(root / "missing-target.jpg")
+
+            again = wd.prepare_video_bridge(
+                str(video), data_dir=data_dir,
+                which=lambda n: "/usr/bin/ffmpeg" if n == "ffmpeg" else None,
+                run_cmd=fake_run,
+            )
+            self.assertTrue(alias.is_symlink())
+            self.assertFalse(alias.exists())
+            self.assertTrue(again["session_path_is_alias"])
+            self.assertNotEqual(again["session_path"], str(alias))
+            self.assertTrue(Path(again["session_path"]).is_file())
+
+    def test_video_bridge_cleanup_preserves_in_place_modified_alias(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "data"
+            wallpapers = root / "wallpapers"
+            wallpapers.mkdir()
+            video = wallpapers / "clip.mp4"
+            video.write_bytes(b"video")
+
+            def fake_run(argv: list[str], **kwargs):
+                Path(argv[-1]).write_bytes(b"\xff\xd8\xff\xe0fakejpeg")
+                return _FakeCompletedProcess(0)
+
+            res = wd.prepare_video_bridge(
+                str(video), data_dir=data_dir,
+                which=lambda n: "/usr/bin/ffmpeg" if n == "ffmpeg" else None,
+                run_cmd=fake_run,
+            )
+            alias = Path(res["session_path"])
+            alias.unlink()
+            alias.write_bytes(Path(res["bridge_path"]).read_bytes())
+            index = wd.load_video_bridge_index(data_dir)
+            entry = dict(index[res["video_id"]])
+            entry["session_identity"] = wd._file_identity(alias)
+            entry["session_content_hash"] = wd._file_sha256(alias)
+            wd.save_video_bridge_entry(res["video_id"], entry, data_dir=data_dir)
+
+            inode = alias.stat().st_ino
+            with alias.open("ab") as handle:
+                handle.write(b"user edit")
+            self.assertEqual(alias.stat().st_ino, inode)
+
+            cleaned = wd.cleanup_video_bridge_aliases(
+                ["/some/other/active/wallpaper.jpg"],
+                data_dir=data_dir,
+            )
+            self.assertEqual(cleaned["removed"], [])
+            self.assertTrue(alias.is_file())
+            self.assertTrue(alias.read_bytes().endswith(b"user edit"))
+
+            alias.unlink()
+            alias.write_bytes(Path(res["bridge_path"]).read_bytes())
+            replaced = wd.cleanup_video_bridge_aliases(
+                ["/some/other/active/wallpaper.jpg"],
+                data_dir=data_dir,
+            )
+            self.assertEqual(replaced["removed"], [])
+            self.assertTrue(alias.is_file())
+
+    def test_video_bridge_resolve_persists_created_alias(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "data"
+            wallpapers = root / "wallpapers"
+            wallpapers.mkdir()
+            video = wallpapers / "clip.mp4"
+            video.write_bytes(b"video")
+
+            def fake_run(argv: list[str], **kwargs):
+                Path(argv[-1]).write_bytes(b"\xff\xd8\xff\xe0fakejpeg")
+                return _FakeCompletedProcess(0)
+
+            res = wd.prepare_video_bridge(
+                str(video), data_dir=data_dir,
+                which=lambda n: "/usr/bin/ffmpeg" if n == "ffmpeg" else None,
+                run_cmd=fake_run,
+            )
+            alias = Path(res["session_path"])
+            alias.unlink()
+            index = wd.load_video_bridge_index(data_dir)
+            entry = dict(index[res["video_id"]])
+            entry.pop("session_path", None)
+            entry.pop("session_identity", None)
+            entry.pop("session_content_hash", None)
+            index[res["video_id"]] = entry
+            wd.video_bridge_index_path(data_dir).write_text(json.dumps(index), encoding="utf-8")
+
+            first = wd.handle_video_bridge_resolve(
+                {"video_id": res["video_id"]},
+                data_dir=data_dir,
+            )
+            self.assertTrue(first["session_path_is_alias"])
+            stored = wd.load_video_bridge_index(data_dir)[res["video_id"]]
+            self.assertEqual(stored["session_path"], first["session_path"])
+            self.assertTrue(stored["session_identity"])
+            self.assertTrue(stored["session_content_hash"])
+
+            second = wd.handle_video_bridge_resolve(
+                {"video_id": res["video_id"]},
+                data_dir=data_dir,
+            )
+            self.assertEqual(second["session_path"], first["session_path"])
+            self.assertTrue(second["session_path_is_alias"])
+
+    def test_video_bridge_resolve_reports_legacy_alias_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "data"
+            wallpapers = root / "wallpapers"
+            wallpapers.mkdir()
+            video = wallpapers / "clip.mp4"
+            video.write_bytes(b"video")
+
+            def fake_run(argv: list[str], **kwargs):
+                Path(argv[-1]).write_bytes(b"\xff\xd8\xff\xe0fakejpeg")
+                return _FakeCompletedProcess(0)
+
+            res = wd.prepare_video_bridge(
+                str(video),
+                data_dir=data_dir,
+                which=lambda n: "/usr/bin/ffmpeg" if n == "ffmpeg" else None,
+                run_cmd=fake_run,
+            )
+            legacy_dir = wallpapers / wd.VIDEO_BRIDGE_SESSION_DIR
+            legacy_dir.symlink_to(data_dir / "video-bridges", target_is_directory=True)
+            legacy_path = legacy_dir / Path(res["bridge_path"]).name
+
+            resolved = wd.handle_video_bridge_resolve(
+                {"video_id": res["video_id"]},
+                data_dir=data_dir,
+            )
+            self.assertEqual(resolved["legacy_session_path"], str(legacy_path))
+
+    def test_video_bridge_session_path_never_replaces_user_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "data"
+            wallpapers = root / "wallpapers"
+            wallpapers.mkdir()
+            video = wallpapers / "clip.mp4"
+            video.write_bytes(b"video")
+            video_id = wd.hashlib.sha256(str(video.resolve()).encode("utf-8")).hexdigest()[:12]
+            user_path = wallpapers / f"{video.name} [vid-{video_id}].jpg"
+            user_path.write_text("user data", encoding="utf-8")
+
+            def fake_run(argv: list[str], **kwargs):
+                Path(argv[-1]).write_bytes(b"\xff\xd8\xff\xe0fakejpeg")
+                return _FakeCompletedProcess(0)
+
+            res = wd.prepare_video_bridge(
+                str(video),
+                data_dir=data_dir,
+                which=lambda n: "/usr/bin/ffmpeg" if n == "ffmpeg" else None,
+                run_cmd=fake_run,
+            )
+            self.assertTrue(res["session_path_is_alias"])
+            self.assertNotEqual(res["session_path"], str(user_path))
+            self.assertTrue(Path(res["session_path"]).name.endswith(f" [vid-{video_id}].jpg"))
+            self.assertEqual(user_path.read_text(encoding="utf-8"), "user data")
 
     def test_we_control_apply_video_mixed_with_we_scene(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -5573,6 +5919,714 @@ class CodeRabbitAuditFixesTests(unittest.TestCase):
                         self.assertNotIn("eDP-1", out_fps)
                     finally:
                         sock_srv.close()
+
+    def _prepare_video_bridge_fixture(self, root: Path, video: Path, data_dir: Path) -> dict:
+        video.write_bytes(b"video")
+
+        def fake_run(argv: list[str], **kwargs):
+            Path(argv[-1]).write_bytes(b"\xff\xd8\xff\xe0fakejpeg")
+            return _FakeCompletedProcess(0)
+
+        return wd.prepare_video_bridge(
+            str(video),
+            data_dir=data_dir,
+            which=lambda name: "/usr/bin/ffmpeg" if name == "ffmpeg" else None,
+            run_cmd=fake_run,
+        )
+
+    def test_video_bridge_alias_edit_does_not_mutate_master(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "data"
+            wallpapers = root / "wallpapers"
+            wallpapers.mkdir()
+            video = wallpapers / "clip.mp4"
+            res = self._prepare_video_bridge_fixture(root, video, data_dir)
+            master = Path(res["bridge_path"])
+            alias = Path(res["session_path"])
+            master_before = master.read_bytes()
+
+            with alias.open("ab") as handle:
+                handle.write(b"user edit")
+
+            self.assertEqual(master.read_bytes(), master_before)
+
+    def test_video_bridge_prepare_preserves_registered_alias_requiring_replacement(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "data"
+            wallpapers = root / "wallpapers"
+            wallpapers.mkdir()
+            video = wallpapers / "clip.mp4"
+            res = self._prepare_video_bridge_fixture(root, video, data_dir)
+            alias = Path(res["session_path"])
+            alias.unlink()
+            alias.write_bytes(b"user replacement")
+
+            index = wd.load_video_bridge_index(data_dir)
+            entry = dict(index[res["video_id"]])
+            entry["session_identity"] = wd._file_identity(alias)
+            entry["session_content_hash"] = wd._file_sha256(alias)
+            wd.save_video_bridge_entry(res["video_id"], entry, data_dir=data_dir)
+
+            real_replace = wd.os.replace
+
+            def guard_alias_replace(src, dst):
+                if Path(dst) == alias:
+                    raise AssertionError("alias must not be replaced")
+                return real_replace(src, dst)
+
+            with mock.patch.object(wd.os, "replace", side_effect=guard_alias_replace):
+                again = self._prepare_video_bridge_fixture(root, video, data_dir)
+
+            self.assertTrue(again["session_path_is_alias"])
+            self.assertNotEqual(again["session_path"], str(alias))
+            self.assertTrue(Path(again["session_path"]).name.endswith(f" [vid-{res['video_id']}].jpg"))
+            self.assertEqual(alias.read_bytes(), b"user replacement")
+
+            third = self._prepare_video_bridge_fixture(root, video, data_dir)
+
+            self.assertTrue(third["session_path_is_alias"])
+            self.assertEqual(third["session_path"], again["session_path"])
+
+    def test_video_bridge_prepare_reuses_alternate_alias_after_video_and_poster_change(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "data"
+            wallpapers = root / "wallpapers"
+            wallpapers.mkdir()
+            video = wallpapers / "clip.mp4"
+
+            def prepare_with_poster(video_bytes, poster_bytes):
+                video.write_bytes(video_bytes)
+
+                def fake_run(argv, **kwargs):
+                    Path(argv[-1]).write_bytes(poster_bytes)
+                    return _FakeCompletedProcess(0)
+
+                return wd.prepare_video_bridge(
+                    str(video),
+                    data_dir=data_dir,
+                    which=lambda name: "/usr/bin/ffmpeg" if name == "ffmpeg" else None,
+                    run_cmd=fake_run,
+                )
+
+            first = prepare_with_poster(b"video v1", b"\xff\xd8\xff\xe0poster-one")
+            first_alias = Path(first["session_path"])
+            second = prepare_with_poster(b"video v2", b"\xff\xd8\xff\xe0poster-two")
+            second_alias = Path(second["session_path"])
+
+            self.assertTrue(second["session_path_is_alias"])
+            self.assertNotEqual(second_alias, first_alias)
+            self.assertTrue(second_alias.name.endswith(f" [vid-{first['video_id']}].jpg"))
+            self.assertEqual(second_alias.read_bytes(), b"\xff\xd8\xff\xe0poster-two")
+            self.assertEqual(first_alias.read_bytes(), b"\xff\xd8\xff\xe0poster-one")
+
+            third = prepare_with_poster(b"video v2", b"\xff\xd8\xff\xe0poster-two")
+
+            self.assertTrue(third["session_path_is_alias"])
+            self.assertEqual(third["session_path"], second["session_path"])
+
+    def test_video_bridge_cleanup_preserves_registered_user_replacement(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "data"
+            wallpapers = root / "wallpapers"
+            wallpapers.mkdir()
+            video = wallpapers / "clip.mp4"
+            res = self._prepare_video_bridge_fixture(root, video, data_dir)
+            alias = Path(res["session_path"])
+            alias.unlink()
+            alias.write_bytes(b"user replacement")
+
+            index = wd.load_video_bridge_index(data_dir)
+            entry = dict(index[res["video_id"]])
+            entry["session_identity"] = wd._file_identity(alias)
+            entry["session_content_hash"] = wd._file_sha256(alias)
+            wd.save_video_bridge_entry(res["video_id"], entry, data_dir=data_dir)
+
+            cleaned = wd.cleanup_video_bridge_aliases(
+                ["/some/other/active/wallpaper.jpg"],
+                data_dir=data_dir,
+            )
+
+            self.assertEqual(cleaned["removed"], [])
+            self.assertEqual(alias.read_bytes(), b"user replacement")
+
+    def test_video_bridge_resolve_does_not_adopt_alias_replaced_after_publish(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "data"
+            wallpapers = root / "wallpapers"
+            wallpapers.mkdir()
+            video = wallpapers / "clip.mp4"
+            res = self._prepare_video_bridge_fixture(root, video, data_dir)
+            alias = Path(res["session_path"])
+            original_identity = res["session_identity"]
+            original_hash = res["session_content_hash"]
+            alias.unlink()
+
+            index = wd.load_video_bridge_index(data_dir)
+            entry = dict(index[res["video_id"]])
+            entry.pop("session_path", None)
+            entry.pop("session_identity", None)
+            entry.pop("session_content_hash", None)
+            index[res["video_id"]] = entry
+            wd.video_bridge_index_path(data_dir).write_text(json.dumps(index), encoding="utf-8")
+
+            real_helper = wd._video_bridge_session_path
+            published_metadata = {}
+
+            def swap_after_publish(*args, **kwargs):
+                result = real_helper(*args, **kwargs)
+                published = result.path if hasattr(result, "path") else str(result)
+                published_metadata["identity"] = result.identity
+                published_metadata["content_hash"] = result.content_hash
+                if published and published != res["bridge_path"]:
+                    published_path = Path(published)
+                    published_path.unlink()
+                    published_path.write_bytes(b"user replacement")
+                return result
+
+            with mock.patch.object(wd, "_video_bridge_session_path", side_effect=swap_after_publish):
+                wd.handle_video_bridge_resolve({"video_id": res["video_id"]}, data_dir=data_dir)
+
+            stored = wd.load_video_bridge_index(data_dir)[res["video_id"]]
+            self.assertEqual(alias.read_bytes(), b"user replacement")
+            self.assertEqual(stored.get("session_identity"), published_metadata["identity"])
+            self.assertEqual(stored.get("session_content_hash"), published_metadata["content_hash"])
+            self.assertNotEqual(stored.get("session_content_hash"), wd._file_sha256(alias))
+
+    def test_video_bridge_cached_prepare_does_not_adopt_alias_replaced_after_publish(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "data"
+            wallpapers = root / "wallpapers"
+            wallpapers.mkdir()
+            video = wallpapers / "clip.mp4"
+            res = self._prepare_video_bridge_fixture(root, video, data_dir)
+            alias = Path(res["session_path"])
+            original_identity = res["session_identity"]
+            original_hash = res["session_content_hash"]
+            real_helper = wd._video_bridge_session_path
+
+            def swap_after_publish(*args, **kwargs):
+                result = real_helper(*args, **kwargs)
+                published = result.path if hasattr(result, "path") else str(result)
+                if published and published != res["bridge_path"]:
+                    published_path = Path(published)
+                    published_path.unlink()
+                    published_path.write_bytes(b"user replacement")
+                return result
+
+            def fail_ffmpeg(*args, **kwargs):
+                raise AssertionError("cached prepare must not execute ffmpeg")
+
+            with mock.patch.object(wd, "_video_bridge_session_path", side_effect=swap_after_publish):
+                again = wd.prepare_video_bridge(
+                    str(video),
+                    data_dir=data_dir,
+                    which=lambda name: "/usr/bin/ffmpeg" if name == "ffmpeg" else None,
+                    run_cmd=fail_ffmpeg,
+                )
+
+            stored = wd.load_video_bridge_index(data_dir)[res["video_id"]]
+            self.assertTrue(again["cached"])
+            self.assertTrue(again["session_path_is_alias"])
+            self.assertEqual(alias.read_bytes(), b"user replacement")
+            self.assertEqual(stored.get("session_identity"), original_identity)
+            self.assertEqual(stored.get("session_content_hash"), original_hash)
+            self.assertNotEqual(stored.get("session_content_hash"), wd._file_sha256(alias))
+
+    def test_video_bridge_prepare_persists_changed_source_metadata_without_session_change(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "data"
+            wallpapers = root / "wallpapers"
+            wallpapers.mkdir()
+            video = wallpapers / "clip.mp4"
+            ffmpeg_calls = []
+
+            def fake_run(argv, **kwargs):
+                ffmpeg_calls.append(argv)
+                Path(argv[-1]).write_bytes(b"\xff\xd8\xff\xe0fakejpeg")
+                return _FakeCompletedProcess(0)
+
+            video.write_bytes(b"video")
+            first = wd.prepare_video_bridge(
+                str(video),
+                data_dir=data_dir,
+                which=lambda name: "/usr/bin/ffmpeg" if name == "ffmpeg" else None,
+                run_cmd=fake_run,
+            )
+            video.write_bytes(b"version-two-longer")
+            second = wd.prepare_video_bridge(
+                str(video),
+                data_dir=data_dir,
+                which=lambda name: "/usr/bin/ffmpeg" if name == "ffmpeg" else None,
+                run_cmd=fake_run,
+            )
+            stored = wd.load_video_bridge_index(data_dir)[first["video_id"]]
+            st = video.stat()
+            self.assertFalse(second["cached"])
+            self.assertTrue(second["index_persisted"])
+            self.assertEqual(stored["size"], st.st_size)
+            self.assertEqual(stored["mtime_ns"], st.st_mtime_ns)
+
+            third = wd.prepare_video_bridge(
+                str(video),
+                data_dir=data_dir,
+                which=lambda name: "/usr/bin/ffmpeg" if name == "ffmpeg" else None,
+                run_cmd=fake_run,
+            )
+            self.assertTrue(third["cached"])
+            self.assertEqual(len(ffmpeg_calls), 2)
+
+    def test_video_bridge_cached_prepare_survives_index_write_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "data"
+            wallpapers = root / "wallpapers"
+            wallpapers.mkdir()
+            video = wallpapers / "clip.mp4"
+            res = self._prepare_video_bridge_fixture(root, video, data_dir)
+            index = wd.load_video_bridge_index(data_dir)
+            entry = dict(index[res["video_id"]])
+            for key in ("session_path", "session_identity", "session_content_hash"):
+                entry.pop(key, None)
+            wd.save_video_bridge_entry(res["video_id"], entry, data_dir=data_dir)
+
+            def fail_ffmpeg(*args, **kwargs):
+                raise AssertionError("cached prepare must not execute ffmpeg")
+
+            with mock.patch.object(wd, "save_video_bridge_entry", side_effect=OSError("read-only index")):
+                again = wd.prepare_video_bridge(
+                    str(video),
+                    data_dir=data_dir,
+                    which=lambda name: "/usr/bin/ffmpeg" if name == "ffmpeg" else None,
+                    run_cmd=fail_ffmpeg,
+                )
+
+            self.assertTrue(again["cached"])
+            self.assertFalse(again["index_persisted"])
+            self.assertTrue(again["warning"])
+            self.assertEqual(again["session_path"], res["bridge_path"])
+            self.assertFalse(again["session_path_is_alias"])
+
+    def test_video_bridge_cached_prepare_survives_lock_acquisition_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "data"
+            wallpapers = root / "wallpapers"
+            wallpapers.mkdir()
+            video = wallpapers / "clip.mp4"
+            res = self._prepare_video_bridge_fixture(root, video, data_dir)
+            index_before = wd.video_bridge_index_path(data_dir).read_bytes()
+            library_before = sorted(path.name for path in wallpapers.iterdir())
+
+            def fail_ffmpeg(*args, **kwargs):
+                raise AssertionError("cached prepare must not execute ffmpeg")
+
+            for lock_error in (
+                PermissionError("read-only locks"),
+                OSError(errno.EROFS, "read-only filesystem"),
+            ):
+                with self.subTest(lock_error=type(lock_error).__name__):
+                    with mock.patch.object(
+                        wd,
+                        "_locked_file",
+                        side_effect=lock_error,
+                    ):
+                        with mock.patch.object(
+                            wd,
+                            "_video_bridge_session_path",
+                            side_effect=AssertionError("session mutation requires the lock"),
+                        ):
+                            again = wd.prepare_video_bridge(
+                                str(video),
+                                data_dir=data_dir,
+                                which=lambda name: "/usr/bin/ffmpeg" if name == "ffmpeg" else None,
+                                run_cmd=fail_ffmpeg,
+                            )
+
+                    self.assertTrue(again["cached"])
+                    self.assertFalse(again["index_persisted"])
+                    self.assertEqual(again["session_path"], res["bridge_path"])
+                    self.assertFalse(again["session_path_is_alias"])
+                    self.assertEqual(
+                        wd.video_bridge_index_path(data_dir).read_bytes(),
+                        index_before,
+                    )
+                    self.assertEqual(
+                        sorted(path.name for path in wallpapers.iterdir()),
+                        library_before,
+                    )
+                    self.assertEqual(
+                        again["warning"],
+                        "Video bridge session lock unavailable",
+                    )
+
+    def test_video_bridge_query_does_not_create_alias_or_write_index(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "data"
+            wallpapers = root / "wallpapers"
+            wallpapers.mkdir()
+            video = wallpapers / "clip.mp4"
+            res = self._prepare_video_bridge_fixture(root, video, data_dir)
+            alias = Path(res["session_path"])
+            alias.unlink()
+            index_before = wd.video_bridge_index_path(data_dir).read_bytes()
+            library_before = sorted(path.name for path in wallpapers.iterdir())
+
+            with mock.patch.object(
+                wd,
+                "save_video_bridge_entry",
+                side_effect=AssertionError("query must not write the index"),
+            ):
+                resolved = wd.handle_video_bridge_resolve(
+                    {"video_id": res["video_id"], "mode": "query"},
+                    data_dir=data_dir,
+                )
+
+            self.assertEqual(resolved["video_path"], str(video.resolve()))
+            self.assertTrue(resolved["poster_available"])
+            self.assertTrue(resolved["read_only"])
+            self.assertEqual(resolved["session_path"], res["bridge_path"])
+            self.assertFalse(resolved["session_path_is_alias"])
+            self.assertFalse(alias.exists())
+            self.assertEqual(wd.video_bridge_index_path(data_dir).read_bytes(), index_before)
+            self.assertEqual(sorted(path.name for path in wallpapers.iterdir()), library_before)
+
+    def test_video_bridge_query_returns_existing_alias_without_writing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "data"
+            wallpapers = root / "wallpapers"
+            wallpapers.mkdir()
+            video = wallpapers / "clip.mp4"
+            res = self._prepare_video_bridge_fixture(root, video, data_dir)
+            alias = Path(res["session_path"])
+            index_before = wd.video_bridge_index_path(data_dir).read_bytes()
+
+            with mock.patch.object(
+                wd,
+                "save_video_bridge_entry",
+                side_effect=AssertionError("query must not write the index"),
+            ):
+                resolved = wd.handle_video_bridge_resolve(
+                    {"video_id": res["video_id"], "mode": "query"},
+                    data_dir=data_dir,
+                )
+
+            self.assertTrue(resolved["session_path_is_alias"])
+            self.assertEqual(resolved["session_path"], str(alias))
+            self.assertEqual(resolved["session_identity"], wd._file_identity(alias))
+            self.assertEqual(resolved["session_content_hash"], wd._file_sha256(alias))
+            self.assertEqual(wd.video_bridge_index_path(data_dir).read_bytes(), index_before)
+
+    def test_video_bridge_pending_session_recovers_only_matching_alias(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "data"
+            wallpapers = root / "wallpapers"
+            wallpapers.mkdir()
+            video = wallpapers / "clip.mp4"
+            res = self._prepare_video_bridge_fixture(root, video, data_dir)
+            alias = Path(res["session_path"])
+
+            index = wd.load_video_bridge_index(data_dir)
+            entry = dict(index[res["video_id"]])
+            entry["session_pending"] = {
+                "path": str(alias),
+                "identity": wd._file_identity(alias),
+                "content_hash": wd._file_sha256(alias),
+            }
+            for key in ("session_path", "session_identity", "session_content_hash"):
+                entry.pop(key, None)
+            index[res["video_id"]] = entry
+            wd.video_bridge_index_path(data_dir).write_text(json.dumps(index), encoding="utf-8")
+
+            resolved = wd.handle_video_bridge_resolve({"video_id": res["video_id"]}, data_dir=data_dir)
+            stored = wd.load_video_bridge_index(data_dir)[res["video_id"]]
+            self.assertEqual(resolved["session_path"], str(alias))
+            self.assertEqual(stored["session_path"], str(alias))
+            self.assertNotIn("session_pending", stored)
+
+            alias.unlink()
+            alias.write_bytes(b"user replacement")
+            entry = dict(stored)
+            entry["session_pending"] = {
+                "path": str(alias),
+                "identity": "0:0",
+                "content_hash": "0" * 64,
+            }
+            for key in ("session_path", "session_identity", "session_content_hash"):
+                entry.pop(key, None)
+            wd.save_video_bridge_entry(res["video_id"], entry, data_dir=data_dir)
+
+            wd.handle_video_bridge_resolve({"video_id": res["video_id"]}, data_dir=data_dir)
+            stored = wd.load_video_bridge_index(data_dir)[res["video_id"]]
+            self.assertEqual(alias.read_bytes(), b"user replacement")
+            self.assertNotEqual(stored.get("session_path"), str(alias))
+            self.assertNotIn("session_pending", stored)
+
+    def test_video_bridge_pending_session_recovers_alternate_alias(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "data"
+            wallpapers = root / "wallpapers"
+            wallpapers.mkdir()
+            video = wallpapers / "clip.mp4"
+            res = self._prepare_video_bridge_fixture(root, video, data_dir)
+            master = Path(res["bridge_path"])
+            digest = wd._file_sha256(master)
+            alternate = wallpapers / (
+                f"{video.name} [{digest[:12]}] [vid-{res['video_id']}].jpg"
+            )
+            alternate.write_bytes(master.read_bytes())
+
+            index = wd.load_video_bridge_index(data_dir)
+            entry = dict(index[res["video_id"]])
+            entry["session_pending"] = {
+                "path": str(alternate),
+                "identity": wd._file_identity(alternate),
+                "content_hash": wd._file_sha256(alternate),
+            }
+            for key in ("session_path", "session_identity", "session_content_hash"):
+                entry.pop(key, None)
+            wd.save_video_bridge_entry(res["video_id"], entry, data_dir=data_dir)
+
+            resolved = wd.handle_video_bridge_resolve(
+                {"video_id": res["video_id"]},
+                data_dir=data_dir,
+            )
+            stored = wd.load_video_bridge_index(data_dir)[res["video_id"]]
+
+            self.assertEqual(resolved["session_path"], str(alternate))
+            self.assertEqual(stored["session_path"], str(alternate))
+            self.assertNotIn("session_pending", stored)
+
+    def test_video_bridge_resolve_survives_index_write_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "data"
+            wallpapers = root / "wallpapers"
+            wallpapers.mkdir()
+            video = wallpapers / "clip.mp4"
+            res = self._prepare_video_bridge_fixture(root, video, data_dir)
+            alias = Path(res["session_path"])
+            alias.unlink()
+
+            index = wd.load_video_bridge_index(data_dir)
+            entry = dict(index[res["video_id"]])
+            for key in ("session_path", "session_identity", "session_content_hash"):
+                entry.pop(key, None)
+            index[res["video_id"]] = entry
+            wd.video_bridge_index_path(data_dir).write_text(json.dumps(index), encoding="utf-8")
+
+            real_save = wd.save_video_bridge_entry
+
+            def fail_final_save(video_id, entry, *, data_dir=None):
+                if entry.get("session_pending"):
+                    return real_save(video_id, entry, data_dir=data_dir)
+                raise OSError("simulated index write failure")
+
+            with mock.patch.object(wd, "save_video_bridge_entry", side_effect=fail_final_save):
+                resolved = wd.handle_video_bridge_resolve({"video_id": res["video_id"]}, data_dir=data_dir)
+
+            self.assertEqual(resolved["type"], "video_bridge_resolved")
+            self.assertFalse(resolved["index_persisted"])
+            self.assertTrue(resolved["warning"])
+            self.assertIn("session_pending", wd.load_video_bridge_index(data_dir)[res["video_id"]])
+
+            recovered = wd.handle_video_bridge_resolve({"video_id": res["video_id"]}, data_dir=data_dir)
+            stored = wd.load_video_bridge_index(data_dir)[res["video_id"]]
+            self.assertTrue(recovered["index_persisted"])
+            self.assertEqual(stored["session_path"], recovered["session_path"])
+            self.assertNotIn("session_pending", stored)
+
+    def test_video_bridge_resolve_returns_master_when_pending_write_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "data"
+            wallpapers = root / "wallpapers"
+            wallpapers.mkdir()
+            video = wallpapers / "clip.mp4"
+            res = self._prepare_video_bridge_fixture(root, video, data_dir)
+            alias = Path(res["session_path"])
+            alias.unlink()
+
+            with mock.patch.object(wd, "save_video_bridge_entry", side_effect=OSError("disk full")):
+                resolved = wd.handle_video_bridge_resolve({"video_id": res["video_id"]}, data_dir=data_dir)
+
+            self.assertEqual(resolved["type"], "video_bridge_resolved")
+            self.assertFalse(resolved["index_persisted"])
+            self.assertTrue(resolved["warning"])
+            self.assertEqual(resolved["session_path"], res["bridge_path"])
+            self.assertFalse(resolved["session_path_is_alias"])
+            self.assertFalse(alias.exists())
+
+    def test_video_bridge_alias_temp_does_not_follow_replaced_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "data"
+            wallpapers = root / "wallpapers"
+            wallpapers.mkdir()
+            video = wallpapers / "clip.mp4"
+            victim_dir = root / "victim"
+            victim_dir.mkdir()
+            victim_poster = victim_dir / "poster.jpg"
+            victim_marker = victim_dir / wd.ALIAS_TEMP_MARKER_NAME
+            victim_poster.write_bytes(b"ORIGINAL POSTER")
+            victim_marker.write_bytes(b"ORIGINAL MARKER")
+            real_open = wd.os.open
+            real_write = wd.os.write
+            poster_fd = None
+            injected = False
+
+            def track_poster_fd(path, flags, *args, **kwargs):
+                nonlocal poster_fd
+                fd = real_open(path, flags, *args, **kwargs)
+                if Path(path).name == "poster.jpg":
+                    poster_fd = fd
+                return fd
+
+            def replace_temp_dir(fd, data):
+                nonlocal injected
+                if fd == poster_fd and not injected:
+                    injected = True
+                    tmp_dir = Path(os.readlink(f"/proc/self/fd/{fd}")).parent
+                    tmp_dir.rename(tmp_dir.with_name(tmp_dir.name + ".original"))
+                    tmp_dir.symlink_to(victim_dir, target_is_directory=True)
+                return real_write(fd, data)
+
+            with mock.patch.object(wd.os, "open", side_effect=track_poster_fd):
+                with mock.patch.object(wd.os, "write", side_effect=replace_temp_dir):
+                    res = self._prepare_video_bridge_fixture(root, video, data_dir)
+
+            self.assertTrue(injected)
+            self.assertTrue(res["session_path_is_alias"])
+            self.assertEqual(victim_poster.read_bytes(), b"ORIGINAL POSTER")
+            self.assertEqual(victim_marker.read_bytes(), b"ORIGINAL MARKER")
+
+    def test_video_bridge_alias_temp_uses_private_directory_and_cleans_up(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            master = root / "master.jpg"
+            master.write_bytes(b"master")
+            alias = root / "clip.mp4.jpg"
+
+            tmp_path, tmp_fd, identity, content_hash, workspace = wd._create_alias_temp(master, alias)
+            self.assertIsNotNone(workspace)
+            try:
+                self.assertEqual(tmp_path.parent.parent, root)
+                self.assertTrue(tmp_path.parent.name.startswith(wd.ALIAS_TEMP_DIR_PREFIX))
+                self.assertEqual(stat.S_IMODE(tmp_path.parent.stat().st_mode), 0o700)
+                self.assertEqual(wd._file_identity(tmp_path), identity)
+                self.assertEqual(wd._file_sha256(tmp_path), content_hash)
+            finally:
+                wd._discard_alias_temp(tmp_fd, workspace)
+
+            self.assertFalse(tmp_path.parent.exists())
+
+    def test_video_bridge_stale_alias_temp_cleanup_is_conservative(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            now = 2_000_000_000.0
+            stale = root / f"{wd.ALIAS_TEMP_DIR_PREFIX}stale"
+            stale.mkdir(mode=0o700)
+            (stale / "poster.jpg").write_bytes(b"stale")
+            marker = stale / wd.ALIAS_TEMP_MARKER_NAME
+            marker.write_bytes(wd.ALIAS_TEMP_MARKER_CONTENT)
+            marker.chmod(0o600)
+            old = now - wd.ALIAS_TEMP_MAX_AGE_SECONDS - 1
+            os.utime(stale, (old, old))
+            impostor = root / f"{wd.ALIAS_TEMP_DIR_PREFIX}impostor"
+            impostor.mkdir(mode=0o700)
+            (impostor / "poster.jpg").write_bytes(b"keep")
+            os.utime(impostor, (old, old))
+            recent = root / f"{wd.ALIAS_TEMP_DIR_PREFIX}recent"
+            recent.mkdir(mode=0o700)
+            recent_time = now - 10
+            os.utime(recent, (recent_time, recent_time))
+            target = root / "target"
+            target.mkdir()
+            (target / "keep.txt").write_bytes(b"keep")
+            link = root / f"{wd.ALIAS_TEMP_DIR_PREFIX}link"
+            link.symlink_to(target, target_is_directory=True)
+
+            wd._cleanup_stale_alias_temp_dirs(root, now=now)
+
+            self.assertFalse(stale.exists())
+            self.assertTrue(impostor.exists())
+            self.assertTrue(recent.exists())
+            self.assertTrue(link.is_symlink())
+            self.assertEqual((target / "keep.txt").read_bytes(), b"keep")
+
+    def test_video_bridge_concurrent_resolves_are_serialized(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "data"
+            wallpapers = root / "wallpapers"
+            wallpapers.mkdir()
+            video = wallpapers / "clip.mp4"
+            res = self._prepare_video_bridge_fixture(root, video, data_dir)
+            alias = Path(res["session_path"])
+            alias.unlink()
+            index = wd.load_video_bridge_index(data_dir)
+            entry = dict(index[res["video_id"]])
+            for key in ("session_path", "session_identity", "session_content_hash"):
+                entry.pop(key, None)
+            wd.save_video_bridge_entry(res["video_id"], entry, data_dir=data_dir)
+
+            guard = threading.Lock()
+            active = 0
+            max_active = 0
+            real_helper = wd._video_bridge_session_path
+
+            def tracked_helper(*args, **kwargs):
+                nonlocal active, max_active
+                with guard:
+                    active += 1
+                    max_active = max(max_active, active)
+                try:
+                    time.sleep(0.05)
+                    return real_helper(*args, **kwargs)
+                finally:
+                    with guard:
+                        active -= 1
+
+            def resolve_once(_):
+                return wd.handle_video_bridge_resolve(
+                    {"video_id": res["video_id"]},
+                    data_dir=data_dir,
+                )
+
+            with mock.patch.object(wd, "_video_bridge_session_path", side_effect=tracked_helper):
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    results = list(pool.map(resolve_once, range(2)))
+
+            stored = wd.load_video_bridge_index(data_dir)[res["video_id"]]
+            self.assertEqual(max_active, 1)
+            self.assertTrue(all(item["session_path_is_alias"] for item in results))
+            self.assertTrue(alias.is_file())
+            self.assertEqual(stored["session_path"], str(alias))
+            self.assertEqual(stored["session_identity"], wd._file_identity(alias))
+            self.assertEqual(stored["session_content_hash"], wd._file_sha256(alias))
+
+
+class QmlLifecycleSourceTests(unittest.TestCase):
+    def test_disable_clears_video_bridge_session_marks(self) -> None:
+        qml_path = Path(__file__).resolve().parents[1] / "SkwdTransitions.qml"
+        text = qml_path.read_text(encoding="utf-8")
+        start = text.index("    onEnabledChanged: {")
+        end = text.index("    onWeEnabledChanged: {", start)
+        block = text[start:end]
+        disabled = block[block.index("        if (!enabled) {"):block.index("        } else {")]
+        reset = "root._videoBridgeSessionChecked = ({});"
+        self.assertIn(reset, disabled)
+        self.assertLess(disabled.index(reset), disabled.index('root.bumpVideoBridgeGen("")'))
 
 
 if __name__ == "__main__":

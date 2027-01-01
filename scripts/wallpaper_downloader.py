@@ -33,7 +33,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, NamedTuple
 
 USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
@@ -3141,8 +3141,637 @@ def video_bridges_dir(data_dir: Path | None = None) -> Path:
     return plugin_data_dir(data_dir) / "video-bridges"
 
 
+VIDEO_BRIDGE_SESSION_DIR = ".dms-skwd-video-bridges"
+ALIAS_TEMP_DIR_PREFIX = ".dms-skwd-alias-"
+ALIAS_TEMP_MAX_AGE_SECONDS = 3600
+ALIAS_TEMP_MARKER_NAME = ".dms-skwd-owner"
+ALIAS_TEMP_MARKER_CONTENT = b"dms-skwd-transitions alias temp\n"
+
+
+class _VideoBridgeSession(NamedTuple):
+    path: str
+    identity: str = ""
+    content_hash: str = ""
+    is_alias: bool = False
+    index_persisted: bool = True
+    warning: str = ""
+    pending_blocked: bool = False
+
+
+class _AliasTempWorkspace(NamedTuple):
+    dir_name: str
+    dir_fd: int
+    identity: tuple[int, int]
+    parent_fd: int
+    marker_identity: tuple[int, int] | None = None
+    poster_identity: tuple[int, int] | None = None
+
+
+def _file_identity(path: str | Path) -> str:
+    try:
+        st = Path(path).stat()
+        return f"{st.st_dev}:{st.st_ino}"
+    except OSError:
+        return ""
+
+
+def _file_sha256(path: str | Path) -> str:
+    digest = hashlib.sha256()
+    try:
+        with Path(path).open("rb") as handle:
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(chunk)
+        return digest.hexdigest()
+    except OSError:
+        return ""
+
+
+def _same_file_content(first: Path, second: Path) -> bool:
+    try:
+        if os.path.samefile(first, second):
+            return True
+        if first.stat().st_size != second.stat().st_size:
+            return False
+        return first.read_bytes() == second.read_bytes()
+    except OSError:
+        return False
+
+
+def _registered_session_entry_matches(
+    entry: dict[str, Any],
+    path: Path,
+    master_path: Path,
+) -> bool:
+    identity = str(entry.get("session_identity") or "")
+    content_hash = str(entry.get("session_content_hash") or "")
+    if content_hash:
+        if _file_sha256(path) != content_hash:
+            return False
+        if identity:
+            return identity == _file_identity(path)
+        return True
+    if identity:
+        return identity == _file_identity(path)
+    return _same_file_content(path, master_path)
+
+
+def _registered_session_entry(
+    path: Path,
+    master_path: Path,
+    data_dir: Path | None = None,
+) -> dict[str, Any] | None:
+    target = str(path)
+    for entry in load_video_bridge_index(data_dir).values():
+        if str(entry.get("session_path") or "") != target:
+            continue
+        if _registered_session_entry_matches(entry, path, master_path):
+            return entry
+        return None
+    return None
+
+
+def _is_registered_session_path(
+    path: Path,
+    master_path: Path,
+    data_dir: Path | None = None,
+) -> bool:
+    return _registered_session_entry(path, master_path, data_dir) is not None
+
+
+def _classify_session_alias(
+    alias_path: Path,
+    master_path: Path,
+    data_dir: Path | None = None,
+) -> str:
+    if not os.path.lexists(alias_path):
+        return "create"
+    if alias_path.is_symlink() or not alias_path.is_file():
+        return "refuse"
+    if not _is_registered_session_path(alias_path, master_path, data_dir):
+        return "refuse"
+    if _same_file_content(alias_path, master_path):
+        return "reuse"
+    return "replace"
+
+
+def _select_session_alias(
+    source: Path,
+    video_id: str,
+    master_path: Path,
+    data_dir: Path | None = None,
+) -> tuple[Path, str]:
+    base_alias = source.parent / f"{source.name} [vid-{video_id}].jpg"
+    action = _classify_session_alias(base_alias, master_path, data_dir)
+    if action in ("create", "reuse"):
+        return base_alias, action
+
+    digest = _file_sha256(master_path)
+    for index in range(100):
+        suffix = digest[:12] if index == 0 else f"{digest[:12]}-{index}"
+        candidate = source.parent / f"{source.name} [{suffix}] [vid-{video_id}].jpg"
+        if len(candidate.name.encode("utf-8")) > 240:
+            break
+        action = _classify_session_alias(candidate, master_path, data_dir)
+        if action in ("create", "reuse"):
+            return candidate, action
+    return base_alias, "refuse"
+
+
+def _master_session(
+    master: str,
+    *,
+    index_persisted: bool = True,
+    warning: str = "",
+    pending_blocked: bool = False,
+) -> _VideoBridgeSession:
+    return _VideoBridgeSession(
+        path=str(master),
+        index_persisted=index_persisted,
+        warning=warning,
+        pending_blocked=pending_blocked,
+    )
+
+
+def _recover_pending_session(
+    video_id: str,
+    entry: dict[str, Any],
+    expected_alias: Path,
+    data_dir: Path | None = None,
+) -> tuple[dict[str, Any], bool]:
+    pending = entry.get("session_pending")
+    if not isinstance(pending, dict):
+        return entry, True
+
+    updated = dict(entry)
+    updated.pop("session_pending", None)
+    pending_path = Path(str(pending.get("path") or ""))
+    identity = str(pending.get("identity") or "")
+    content_hash = str(pending.get("content_hash") or "")
+    recovered = False
+    pending_matches = (
+        pending_path.parent == expected_alias.parent
+        and _extract_video_bridge_id_from_stem(pending_path.stem) == video_id
+    )
+    if pending_matches and identity and content_hash:
+        try:
+            if (
+                pending_path.is_file()
+                and not pending_path.is_symlink()
+                and _file_identity(pending_path) == identity
+                and _file_sha256(pending_path) == content_hash
+            ):
+                updated["session_path"] = str(pending_path)
+                updated["session_identity"] = identity
+                updated["session_content_hash"] = content_hash
+                recovered = True
+        except OSError:
+            pass
+    if not recovered:
+        updated["session_path"] = ""
+        updated["session_identity"] = ""
+        updated["session_content_hash"] = ""
+    try:
+        save_video_bridge_entry(video_id, updated, data_dir=data_dir)
+    except (OSError, DownloaderError):
+        return entry, False
+    return updated, True
+
+
+def _write_pending_session(
+    video_id: str,
+    entry: dict[str, Any],
+    alias_path: Path,
+    identity: str,
+    content_hash: str,
+    data_dir: Path | None = None,
+) -> bool:
+    updated = dict(entry)
+    updated["session_pending"] = {
+        "path": str(alias_path),
+        "identity": identity,
+        "content_hash": content_hash,
+    }
+    updated["session_path"] = ""
+    updated["session_identity"] = ""
+    updated["session_content_hash"] = ""
+    try:
+        save_video_bridge_entry(video_id, updated, data_dir=data_dir)
+        return True
+    except (OSError, DownloaderError):
+        return False
+
+
+def _discard_alias_temp(
+    tmp_fd: int | None,
+    workspace: _AliasTempWorkspace,
+) -> None:
+    """Remove only entries that still belong to the temp directory we created."""
+    poster_identity = workspace.poster_identity
+    if tmp_fd is not None and tmp_fd >= 0:
+        try:
+            st = os.fstat(tmp_fd)
+            poster_identity = (st.st_dev, st.st_ino)
+        except OSError:
+            pass
+        try:
+            os.close(tmp_fd)
+        except OSError:
+            pass
+    try:
+        try:
+            dir_stat = os.fstat(workspace.dir_fd)
+        except OSError:
+            return
+        if (dir_stat.st_dev, dir_stat.st_ino) != workspace.identity:
+            return
+        for name, expected_identity in (
+            ("poster.jpg", poster_identity),
+            (ALIAS_TEMP_MARKER_NAME, workspace.marker_identity),
+        ):
+            if expected_identity is None:
+                continue
+            try:
+                entry_stat = os.stat(
+                    name,
+                    dir_fd=workspace.dir_fd,
+                    follow_symlinks=False,
+                )
+                if (entry_stat.st_dev, entry_stat.st_ino) != expected_identity:
+                    continue
+                os.unlink(name, dir_fd=workspace.dir_fd)
+            except OSError:
+                pass
+    finally:
+        try:
+            os.close(workspace.dir_fd)
+        except OSError:
+            pass
+        try:
+            dir_stat = os.stat(
+                workspace.dir_name,
+                dir_fd=workspace.parent_fd,
+                follow_symlinks=False,
+            )
+            if (dir_stat.st_dev, dir_stat.st_ino) == workspace.identity:
+                os.rmdir(workspace.dir_name, dir_fd=workspace.parent_fd)
+        except OSError:
+            pass
+        try:
+            os.close(workspace.parent_fd)
+        except OSError:
+            pass
+
+
+def _cleanup_stale_alias_temp_dirs(
+    parent: Path,
+    *,
+    now: float | None = None,
+) -> None:
+    try:
+        entries = list(parent.iterdir())
+    except OSError:
+        return
+    current = time.time() if now is None else now
+    for entry in entries:
+        try:
+            if not entry.name.startswith(ALIAS_TEMP_DIR_PREFIX) or entry.is_symlink() or not entry.is_dir():
+                continue
+            st = entry.lstat()
+            if st.st_uid != os.geteuid() or stat.S_IMODE(st.st_mode) != 0o700:
+                continue
+            if current - st.st_mtime < ALIAS_TEMP_MAX_AGE_SECONDS:
+                continue
+            marker = entry / ALIAS_TEMP_MARKER_NAME
+            if marker.is_symlink() or not marker.is_file():
+                continue
+            marker_stat = marker.lstat()
+            if (
+                marker_stat.st_uid != os.geteuid()
+                or stat.S_IMODE(marker_stat.st_mode) != 0o600
+                or marker_stat.st_size != len(ALIAS_TEMP_MARKER_CONTENT)
+            ):
+                continue
+            if marker.read_bytes() != ALIAS_TEMP_MARKER_CONTENT:
+                continue
+            shutil.rmtree(entry)
+        except OSError:
+            continue
+
+
+def _create_alias_temp(
+    master: Path,
+    alias_path: Path,
+) -> tuple[Path | None, int, str, str, _AliasTempWorkspace | None]:
+    tmp_path: Path | None = None
+    tmp_fd: int | None = None
+    workspace: _AliasTempWorkspace | None = None
+    try:
+        parent_fd = os.open(
+            alias_path.parent,
+            os.O_RDONLY | getattr(os, "O_DIRECTORY", 0),
+        )
+        workspace = _AliasTempWorkspace("", -1, (0, 0), parent_fd)
+        for _ in range(100):
+            dir_name = f"{ALIAS_TEMP_DIR_PREFIX}{hashlib.sha256(os.urandom(32)).hexdigest()[:16]}"
+            try:
+                os.mkdir(dir_name, 0o700, dir_fd=parent_fd)
+                break
+            except FileExistsError:
+                continue
+        else:
+            raise OSError("Could not allocate video bridge alias temp directory")
+        dir_fd = os.open(
+            dir_name,
+            os.O_RDONLY
+            | getattr(os, "O_DIRECTORY", 0)
+            | getattr(os, "O_NOFOLLOW", 0),
+            dir_fd=parent_fd,
+        )
+        dir_stat = os.fstat(dir_fd)
+        workspace = _AliasTempWorkspace(
+            dir_name=dir_name,
+            dir_fd=dir_fd,
+            identity=(dir_stat.st_dev, dir_stat.st_ino),
+            parent_fd=parent_fd,
+        )
+        tmp_path = alias_path.parent / dir_name / "poster.jpg"
+        tmp_fd = os.open(
+            "poster.jpg",
+            os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+            dir_fd=dir_fd,
+        )
+        marker_fd = os.open(
+            ALIAS_TEMP_MARKER_NAME,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+            dir_fd=dir_fd,
+        )
+        try:
+            marker_stat = os.fstat(marker_fd)
+            workspace = workspace._replace(
+                marker_identity=(marker_stat.st_dev, marker_stat.st_ino)
+            )
+            marker = memoryview(ALIAS_TEMP_MARKER_CONTENT)
+            while marker:
+                written = os.write(marker_fd, marker)
+                if written <= 0:
+                    raise OSError("Short write while marking video bridge alias temp")
+                marker = marker[written:]
+        finally:
+            os.close(marker_fd)
+        with master.open("rb") as src:
+            while True:
+                chunk = src.read(1024 * 1024)
+                if not chunk:
+                    break
+                view = memoryview(chunk)
+                while view:
+                    written = os.write(tmp_fd, view)
+                    if written <= 0:
+                        raise OSError("Short write while preparing video bridge alias")
+                    view = view[written:]
+        st = os.fstat(tmp_fd)
+        identity = f"{st.st_dev}:{st.st_ino}"
+        workspace = workspace._replace(poster_identity=(st.st_dev, st.st_ino))
+        digest = hashlib.sha256()
+        os.lseek(tmp_fd, 0, os.SEEK_SET)
+        while True:
+            chunk = os.read(tmp_fd, 1024 * 1024)
+            if not chunk:
+                break
+            digest.update(chunk)
+        content_hash = digest.hexdigest()
+        os.lseek(tmp_fd, 0, os.SEEK_SET)
+        return tmp_path, tmp_fd, identity, content_hash, workspace
+    except OSError:
+        if workspace is not None:
+            _discard_alias_temp(tmp_fd, workspace)
+        return None, -1, "", "", None
+
+
+def _link_alias_no_overwrite(
+    alias_path: Path,
+    workspace: _AliasTempWorkspace,
+) -> bool:
+    try:
+        if workspace.poster_identity is None:
+            return False
+        source_stat = os.stat(
+            "poster.jpg",
+            dir_fd=workspace.dir_fd,
+            follow_symlinks=False,
+        )
+        if (source_stat.st_dev, source_stat.st_ino) != workspace.poster_identity:
+            return False
+        os.link(
+            "poster.jpg",
+            alias_path.name,
+            src_dir_fd=workspace.dir_fd,
+            dst_dir_fd=workspace.parent_fd,
+            follow_symlinks=False,
+        )
+        return True
+    except OSError:
+        return False
+
+
+
+def _video_bridge_session_path(
+    video_path: str,
+    bridge_path: str,
+    *,
+    data_dir: Path | None = None,
+    entry: dict[str, Any] | None = None,
+) -> _VideoBridgeSession:
+    """Expose a bridge as a real file in the source video's folder for DMS.
+
+    DMS derives the cycling folder and the current position from the active
+    wallpaper path. A copy beside the source video keeps both the folder and
+    the cycling position intact without sharing an inode with the cached
+    master. Existing user files are never replaced.
+    """
+    master = str(bridge_path or "")
+    try:
+        source = Path(video_path).expanduser().resolve()
+        source_dir = source.parent
+        bridges_dir = video_bridges_dir(data_dir).resolve()
+        if not master:
+            return _master_session(master)
+        if source_dir == bridges_dir or bridges_dir in source_dir.parents:
+            return _master_session(master)
+        if "/steamapps/workshop/content/" in str(source_dir):
+            return _master_session(master)
+        video_id = _extract_video_bridge_id_from_stem(Path(master).stem)
+        if not video_id:
+            return _master_session(master)
+        alias_name = f"{source.name} [vid-{video_id}].jpg"
+        # Stay below the common 255-byte filesystem name limit.
+        if len(alias_name.encode("utf-8")) > 240:
+            return _master_session(master)
+        alias_path = source_dir / alias_name
+        _cleanup_stale_alias_temp_dirs(source_dir)
+        base_entry = dict(entry) if isinstance(entry, dict) else {}
+        if not base_entry:
+            base_entry = load_video_bridge_index(data_dir).get(video_id, {})
+        base_entry, recovery_ok = _recover_pending_session(
+            video_id,
+            base_entry,
+            alias_path,
+            data_dir,
+        )
+        if not recovery_ok:
+            return _master_session(
+                master,
+                index_persisted=False,
+                warning="Could not recover pending video bridge alias",
+                pending_blocked=True,
+            )
+
+        alias_path, action = _select_session_alias(
+            source,
+            video_id,
+            Path(master),
+            data_dir,
+        )
+        if action == "reuse":
+            registered = _registered_session_entry(alias_path, Path(master), data_dir)
+            if registered is None:
+                return _master_session(master)
+            return _VideoBridgeSession(
+                path=str(alias_path),
+                identity=str(registered.get("session_identity") or ""),
+                content_hash=str(registered.get("session_content_hash") or ""),
+                is_alias=True,
+            )
+        if action != "create":
+            return _master_session(master)
+        if not base_entry:
+            return _master_session(
+                master,
+                index_persisted=False,
+                warning="Video bridge index entry unavailable",
+            )
+
+        tmp_path, tmp_fd, identity, content_hash, workspace = _create_alias_temp(Path(master), alias_path)
+        if tmp_path is None or workspace is None:
+            return _master_session(
+                master,
+                index_persisted=False,
+                warning="Could not prepare video bridge alias",
+            )
+        try:
+            if not _write_pending_session(
+                video_id,
+                base_entry,
+                alias_path,
+                identity,
+                content_hash,
+                data_dir,
+            ):
+                return _master_session(
+                    master,
+                    index_persisted=False,
+                    warning="Could not journal video bridge alias",
+                )
+            if not _link_alias_no_overwrite(alias_path, workspace):
+                return _master_session(master)
+            try:
+                linked = os.stat(alias_path.name, dir_fd=workspace.parent_fd, follow_symlinks=False)
+                created = os.fstat(tmp_fd)
+            except OSError:
+                return _master_session(
+                    master,
+                    index_persisted=False,
+                    warning="Could not verify published video bridge alias",
+                    pending_blocked=True,
+                )
+            if (linked.st_dev, linked.st_ino) != (created.st_dev, created.st_ino):
+                return _master_session(
+                    master,
+                    index_persisted=False,
+                    warning="Video bridge alias changed during publication",
+                    pending_blocked=True,
+                )
+            return _VideoBridgeSession(
+                path=str(alias_path),
+                identity=identity,
+                content_hash=content_hash,
+                is_alias=True,
+            )
+        finally:
+            _discard_alias_temp(tmp_fd, workspace)
+    except (OSError, RuntimeError):
+        return _master_session(master)
+
+
+def cleanup_video_bridge_aliases(
+    active_paths: list[str] | None = None,
+    *,
+    data_dir: Path | None = None,
+) -> dict[str, Any]:
+    active = {str(Path(p).expanduser()) for p in (active_paths or []) if str(p or "").strip()}
+    skipped: list[str] = []
+    if not active:
+        return {"type": "video_bridge_cleanup", "removed": [], "skipped": skipped}
+    bridges_dir = video_bridges_dir(data_dir).resolve()
+    for video_id, entry in load_video_bridge_index(data_dir).items():
+        session_path = str(entry.get("session_path") or "").strip()
+        if not session_path or session_path in active:
+            continue
+        alias = Path(session_path)
+        if not alias.is_file() or alias.is_symlink():
+            continue
+        if alias.parent == bridges_dir:
+            continue
+        if _extract_video_bridge_id_from_stem(alias.stem) != video_id:
+            continue
+        source = Path(str(entry.get("video_path") or "")).expanduser()
+        if not source.is_file() or alias.parent != source.resolve().parent:
+            continue
+        if not _registered_session_entry_matches(entry, alias, Path(str(entry.get("bridge_path") or ""))):
+            continue
+        # A path in the user's library cannot be unlinked atomically against
+        # the inode that was just validated. Leave it in place rather than
+        # risk deleting a file another process put there.
+        skipped.append(session_path)
+
+    return {"type": "video_bridge_cleanup", "removed": [], "skipped": skipped}
+
+
 def video_bridge_index_path(data_dir: Path | None = None) -> Path:
     return plugin_data_dir(data_dir) / "video-bridge-index.json"
+
+
+def video_bridge_session_lock_path(
+    video_id: str,
+    data_dir: Path | None = None,
+) -> Path:
+    return plugin_data_dir(data_dir) / "locks" / f"video-bridge-{video_id}.lock"
+
+
+@contextmanager
+def _video_bridge_session_transaction(
+    video_id: str,
+    data_dir: Path | None = None,
+    *,
+    allow_unavailable: bool = False,
+):
+    try:
+        lock = _locked_file(video_bridge_session_lock_path(video_id, data_dir))
+        lock.__enter__()
+    except OSError:
+        if not allow_unavailable:
+            raise
+        yield False
+        return
+    try:
+        yield True
+    except BaseException as exc:
+        lock.__exit__(type(exc), exc, exc.__traceback__)
+        raise
+    else:
+        lock.__exit__(None, None, None)
 
 
 VIDEO_BRIDGE_STEM_RE = re.compile(
@@ -3188,6 +3817,42 @@ def save_video_bridge_entry(
         _atomic_write_json(target, idx)
 
 
+def _apply_session_result(
+    video_id: str,
+    entry: dict[str, Any],
+    result: _VideoBridgeSession,
+    *,
+    data_dir: Path | None = None,
+    suppress_errors: bool = False,
+    source_metadata: dict[str, Any] | None = None,
+) -> bool:
+    if result.pending_blocked:
+        return False
+    if result.is_alias and not result.index_persisted:
+        return False
+    updated = dict(entry)
+    if source_metadata:
+        for key, value in source_metadata.items():
+            updated[key] = value
+    updated["session_path"] = result.path
+    if result.is_alias:
+        updated["session_identity"] = result.identity
+        updated["session_content_hash"] = result.content_hash
+    else:
+        updated["session_identity"] = ""
+        updated["session_content_hash"] = ""
+    updated.pop("session_pending", None)
+    if updated == entry:
+        return True
+    try:
+        save_video_bridge_entry(video_id, updated, data_dir=data_dir)
+        return True
+    except (OSError, DownloaderError):
+        if suppress_errors:
+            return False
+        raise
+
+
 def prepare_video_bridge(
     video_path: str,
     *,
@@ -3226,12 +3891,55 @@ def prepare_video_bridge(
         and cached.get("size") == st.st_size
         and Path(str(cached.get("bridge_path") or "")).is_file()
     ):
+        with _video_bridge_session_transaction(
+            video_id,
+            data_dir,
+            allow_unavailable=True,
+        ) as lock_acquired:
+            if not lock_acquired:
+                session = _master_session(
+                    str(cached.get("bridge_path") or ""),
+                    index_persisted=False,
+                    warning="Video bridge session lock unavailable",
+                )
+                persisted = False
+            else:
+                latest = load_video_bridge_index(data_dir).get(video_id, cached)
+                session = _video_bridge_session_path(
+                    real_path,
+                    str(cached.get("bridge_path") or ""),
+                    data_dir=data_dir,
+                    entry=latest,
+                )
+                latest = load_video_bridge_index(data_dir).get(video_id, latest)
+                persisted = _apply_session_result(
+                    video_id,
+                    latest,
+                    session,
+                    data_dir=data_dir,
+                    suppress_errors=True,
+                )
+        if not persisted:
+            session = _master_session(
+                str(cached.get("bridge_path") or ""),
+                index_persisted=False,
+                warning=session.warning or "Failed to persist video bridge session metadata",
+            )
+        index_persisted = bool(persisted and (session.index_persisted or not session.is_alias))
+        warning = "" if persisted else session.warning
         return {
             "type": "video_bridge",
             "video_id": video_id,
             "video_path": real_path,
             "bridge_path": str(cached["bridge_path"]),
+            "session_path": session.path,
+            "session_path_is_alias": session.is_alias,
+            "session_identity": session.identity if session.is_alias else "",
+            "session_content_hash": session.content_hash if session.is_alias else "",
+            "master_bridge_dir": str(bridges_dir),
             "cached": True,
+            "index_persisted": index_persisted,
+            "warning": warning,
         }
 
     ffmpeg_bin = which("ffmpeg")
@@ -3282,22 +3990,47 @@ def prepare_video_bridge(
         except OSError:
             pass
 
-    save_video_bridge_entry(
-        video_id,
-        {
-            "video_path": real_path,
-            "bridge_path": str(bridge_path),
-            "mtime_ns": st.st_mtime_ns,
-            "size": st.st_size,
-        },
-        data_dir=data_dir,
-    )
+    source_metadata = {
+        "video_path": real_path,
+        "bridge_path": str(bridge_path),
+        "mtime_ns": st.st_mtime_ns,
+        "size": st.st_size,
+    }
+    with _video_bridge_session_transaction(video_id, data_dir):
+        latest = load_video_bridge_index(data_dir).get(video_id)
+        base_entry = dict(latest) if isinstance(latest, dict) else {}
+        base_entry.update(source_metadata)
+        session = _video_bridge_session_path(
+            real_path,
+            str(bridge_path),
+            data_dir=data_dir,
+            entry=base_entry,
+        )
+        latest = load_video_bridge_index(data_dir).get(video_id)
+        if not isinstance(latest, dict):
+            latest = {}
+        persisted = _apply_session_result(
+            video_id,
+            latest,
+            session,
+            data_dir=data_dir,
+            source_metadata=source_metadata,
+        )
+    index_persisted = bool(persisted and (session.index_persisted or not session.is_alias))
+    warning = "" if persisted else (session.warning or "Failed to persist video bridge session metadata")
     return {
         "type": "video_bridge",
         "video_id": video_id,
         "video_path": real_path,
         "bridge_path": str(bridge_path),
+        "session_path": session.path,
+        "session_path_is_alias": session.is_alias,
+        "session_identity": session.identity if session.is_alias else "",
+        "session_content_hash": session.content_hash if session.is_alias else "",
+        "master_bridge_dir": str(bridges_dir),
         "cached": False,
+        "index_persisted": index_persisted,
+        "warning": warning,
     }
 
 
@@ -3316,6 +4049,72 @@ def handle_video_bridge_prepare(
     )
 
 
+def _handle_video_bridge_resolve_query(
+    video_id: str,
+    *,
+    data_dir: Path | None = None,
+) -> dict[str, Any]:
+    entry = load_video_bridge_index(data_dir).get(video_id)
+    video_path_raw = str(entry.get("video_path") or "").strip() if isinstance(entry, dict) else ""
+    if not video_path_raw:
+        raise DownloaderError(f"Original video path not found for bridge ID {video_id}")
+    video_file = Path(video_path_raw).expanduser()
+    if not video_file.is_file():
+        raise DownloaderError(f"Original video file not found: {video_file}")
+    bridge_path = str(entry.get("bridge_path") or "").strip()
+    poster_available = bool(bridge_path and Path(bridge_path).is_file())
+    session_path = bridge_path if poster_available else ""
+    session_identity = ""
+    session_content_hash = ""
+    session_path_is_alias = False
+    if poster_available:
+        candidate = Path(str(entry.get("session_path") or "")).expanduser()
+        master = Path(bridge_path)
+        try:
+            if (
+                str(candidate) != str(master)
+                and candidate.is_file()
+                and not candidate.is_symlink()
+                and candidate.parent == video_file.resolve().parent
+                and _extract_video_bridge_id_from_stem(candidate.stem) == video_id
+                and _registered_session_entry_matches(entry, candidate, master)
+            ):
+                session_path = str(candidate)
+                session_identity = str(entry.get("session_identity") or "")
+                session_content_hash = str(entry.get("session_content_hash") or "")
+                session_path_is_alias = True
+        except OSError:
+            pass
+
+    legacy_session_path = ""
+    if bridge_path:
+        try:
+            legacy_dir = Path(video_path_raw).expanduser().resolve().parent / VIDEO_BRIDGE_SESSION_DIR
+            if legacy_dir.is_symlink() and legacy_dir.resolve() == video_bridges_dir(data_dir).resolve():
+                candidate = legacy_dir / Path(bridge_path).name
+                if candidate.is_file():
+                    legacy_session_path = str(candidate)
+        except OSError:
+            pass
+
+    return {
+        "type": "video_bridge_resolved",
+        "video_id": video_id,
+        "video_path": str(video_file.resolve()),
+        "bridge_path": bridge_path,
+        "master_bridge_dir": str(video_bridges_dir(data_dir)),
+        "poster_available": poster_available,
+        "session_path": session_path,
+        "session_path_is_alias": session_path_is_alias,
+        "session_identity": session_identity if session_path_is_alias else "",
+        "session_content_hash": session_content_hash if session_path_is_alias else "",
+        "legacy_session_path": legacy_session_path,
+        "index_persisted": True,
+        "warning": "",
+        "read_only": True,
+    }
+
+
 def handle_video_bridge_resolve(
     request: dict[str, Any],
     *,
@@ -3324,18 +4123,82 @@ def handle_video_bridge_resolve(
     video_id = str(request.get("video_id") or "").strip().lower()
     if not re.fullmatch(r"[0-9a-f]{8,16}", video_id):
         raise DownloaderError("Invalid video bridge ID")
-    entry = load_video_bridge_index(data_dir).get(video_id)
-    video_path_raw = str(entry.get("video_path") or "").strip() if isinstance(entry, dict) else ""
-    if not video_path_raw:
-        raise DownloaderError(f"Original video path not found for bridge ID {video_id}")
-    video_file = Path(video_path_raw).expanduser()
-    if not video_file.is_file():
-        raise DownloaderError(f"Original video file not found: {video_file}")
+    mode = str(request.get("mode") or "migrate").strip().lower()
+    if mode not in ("query", "migrate"):
+        raise DownloaderError(f"Invalid video bridge resolve mode: {mode}")
+    if mode == "query":
+        return _handle_video_bridge_resolve_query(video_id, data_dir=data_dir)
+    with _video_bridge_session_transaction(video_id, data_dir):
+        entry = load_video_bridge_index(data_dir).get(video_id)
+        video_path_raw = str(entry.get("video_path") or "").strip() if isinstance(entry, dict) else ""
+        if not video_path_raw:
+            raise DownloaderError(f"Original video path not found for bridge ID {video_id}")
+        video_file = Path(video_path_raw).expanduser()
+        if not video_file.is_file():
+            raise DownloaderError(f"Original video file not found: {video_file}")
+        bridge_path = str(entry.get("bridge_path") or "").strip()
+        poster_available = bool(bridge_path and Path(bridge_path).is_file())
+        if poster_available:
+            session = _video_bridge_session_path(
+                video_path_raw,
+                bridge_path,
+                data_dir=data_dir,
+                entry=entry,
+            )
+        else:
+            session = _master_session("")
+        legacy_session_path = ""
+        if bridge_path:
+            try:
+                legacy_dir = Path(video_path_raw).expanduser().resolve().parent / VIDEO_BRIDGE_SESSION_DIR
+                if legacy_dir.is_symlink() and legacy_dir.resolve() == video_bridges_dir(data_dir).resolve():
+                    candidate = legacy_dir / Path(bridge_path).name
+                    if candidate.is_file():
+                        legacy_session_path = str(candidate)
+            except OSError:
+                pass
+
+        persisted = True
+        if poster_available:
+            latest = load_video_bridge_index(data_dir).get(video_id, entry)
+            persisted = _apply_session_result(
+                video_id,
+                latest,
+                session,
+                data_dir=data_dir,
+                suppress_errors=True,
+            )
+    index_persisted = bool(persisted and (session.index_persisted or not session.is_alias))
+    warning = "" if persisted else (session.warning or "Failed to persist video bridge session metadata")
     return {
         "type": "video_bridge_resolved",
         "video_id": video_id,
         "video_path": str(video_file.resolve()),
+        "bridge_path": bridge_path,
+        "master_bridge_dir": str(video_bridges_dir(data_dir)),
+        "poster_available": poster_available,
+        "session_path": session.path,
+        "session_path_is_alias": session.is_alias,
+        "session_identity": session.identity if session.is_alias else "",
+        "session_content_hash": session.content_hash if session.is_alias else "",
+        "legacy_session_path": legacy_session_path,
+        "index_persisted": index_persisted,
+        "warning": warning,
     }
+
+
+def handle_video_bridge_cleanup(
+    request: dict[str, Any],
+    *,
+    data_dir: Path | None = None,
+) -> dict[str, Any]:
+    active_paths = request.get("active_paths")
+    if not isinstance(active_paths, list):
+        active_paths = []
+    return cleanup_video_bridge_aliases(
+        [str(path) for path in active_paths if isinstance(path, str)],
+        data_dir=data_dir,
+    )
 
 
 def handle_list_static_wallpapers(
@@ -7826,6 +8689,8 @@ def dispatch(
         return handle_video_bridge_prepare(request)
     if action == "video_bridge_resolve":
         return handle_video_bridge_resolve(request)
+    if action == "video_bridge_cleanup":
+        return handle_video_bridge_cleanup(request)
     if action == "list_static_wallpapers":
         return handle_list_static_wallpapers(request)
     if action == "we_control":

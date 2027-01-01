@@ -141,7 +141,7 @@ Configured under **DMS Settings → Plugins → Skwd Transitions → Scene Optim
 ### Optional `skwd-paper-v2` Video Playback Backend
 Under **Video Optimization**, switch `videoPlaybackBackend` (default `"dms"`) to `"skwd-paper"` to play `.mp4`/`.webm` wallpapers via Vulkan Video / VAAPI hardware decoding through static JPG bridges (`video-bridges/`, `video-bridge-index.json`) without DMS QtMultimedia double-rendering:
 - **Settings:** `videoPlaybackBackend` (`"dms"` / `"skwd-paper"`), `videoMaxFps` (`"30"`), `videoOverviewLiveBlur` (`false`), and `videoInterceptExternal` (`true`, automatically bridges raw videos chosen outside the downloader).
-- **Picker sync & safe fallback:** Syncs active bridged video selection in the **DankDash** wallpaper picker (`Ctrl+Super+S`) via [`DankDashWallpaperHook.qml`](DankDashWallpaperHook.qml), and falls back cleanly to native DMS playback if `skwd-paper-v2` is unavailable.
+- **Picker sync & safe fallback:** Syncs active bridged video selection in the **DankDash** wallpaper picker (`Ctrl+Super+S`) via [`DankDashWallpaperHook.qml`](DankDashWallpaperHook.qml), and falls back cleanly to native DMS playback if `skwd-paper-v2` is unavailable. DankDash lookups are read-only and scoped to the picker's monitor; they do not publish aliases or change the cycling folder. While a video is active, a temporary `<video filename> [vid-<id>].jpg` alias beside the source video keeps DMS's wallpaper/cycling folder and current index anchored to the real library. Existing user files are never replaced, and cleanup conservatively leaves registered aliases in place rather than risk deleting one; only plugin-owned temporary directories are removed. If the source folder is not writable (or is a Steam Workshop content folder), the plugin falls back to the internal cache path.
 
 ### Reactive Power & Performance Profiles
 Driven reactively by `BatteryService` and `PowerProfileWatcher` (zero polling). Settings: `powerProfilesEnabled` (`true`), `powerProfileOverride` (`""`), and `powerRestoreWallpaperOnAC` (`true`). Profiles can be created, duplicated, reordered, edited, deleted, and reset in Settings.
@@ -159,6 +159,8 @@ Driven reactively by `BatteryService` and `PowerProfileWatcher` (zero polling). 
 ## Settings & Capabilities
 
 Configured directly from **DMS Settings → Plugins → Skwd Transitions** ([`SkwdTransitionsSettings.qml`](SkwdTransitionsSettings.qml)):
+
+- **Sectioned settings:** General, Effects, Drawing & AI, Downloads & Video, Wallpaper Engine, and Power pages keep everyday controls separate from advanced tuning. The rail collapses to icons at narrow widths. Use **Ctrl+F** or **/** to search all sections; **Enter** opens the first matching page and **Esc** clears the search.
 
 - **Multi-monitor aware:** Manages independent transition windows across every screen via `Quickshell.screens`.
 - **Material 3 theme integration:** Studio 3D, `cosmic-vortex`, and standard tints can adapt dynamically to your active DMS palette (`theme`), keep original studio colors (`original`), or use custom pickers (`custom`).
@@ -194,14 +196,16 @@ Preprocessed stroke and timing maps are cached deterministically by file hash in
 dms-skwd-transitions/
 ├── plugin.json                    # DMS plugin manifest (id: dmsSkwdTransitions)
 ├── SkwdTransitions.qml            # Main daemon, shader coordinator & hybrid WE orchestrator
-├── SkwdTransitionsSettings.qml    # Material 3 settings UI & optional AI / WE controls
+├── SkwdTransitionsSettings.qml    # Settings shell, shared state & section navigation
+├── components/settings/          # Category rail, search, reusable sections & six settings pages
 ├── DankDashWallpaperHook.qml      # Runtime DankDash / Dank Island buttons, Ctrl+D / Ctrl+S hook & video picker sync
 ├── WallpaperDownloaderModal.qml   # Movable floating browser for 6 sources + Steam Workshop
 ├── WallpaperVideoPreview.qml      # Lazy QtMultimedia muted preview with thumbnail fallback
 ├── models.lock.json               # Locked SHA-256 manifest for ONNX models & runtime
 ├── scripts/
 │   ├── wallpaper_downloader.py    # Hardened stdlib downloader, Steam Workshop & WE backend
-│   └── test_wallpaper_downloader.py # Offline unit & security tests
+│   ├── test_wallpaper_downloader.py # Offline unit & security tests
+│   └── test_video_bridge_qml.js   # Node regression harness for QML lifecycle functions
 ├── shaders/
 │   ├── frag/                      # 46 GLSL fragment shaders
 │   ├── qsb/                       # 46 compiled Qt Shader Baker (.frag.qsb) binaries
@@ -213,6 +217,7 @@ Run the unit test suites:
 
 ```bash
 python3 -m unittest discover -s scripts -p 'test_*.py' -v
+node scripts/test_video_bridge_qml.js
 cargo test --manifest-path tools/dms-draw-prep/Cargo.toml
 ```
 

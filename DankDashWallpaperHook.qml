@@ -15,7 +15,7 @@ Item {
     signal openDownloaderRequested(string screenName)
     signal openSettingsRequested
     signal wallpaperManagerOpened
-    signal resolveVideoBridgeRequested(string videoId)
+    signal resolveVideoBridgeRequested(string videoId, string screenName)
 
     property var _injectedObjects: []
     property int _retryCount: 0
@@ -671,7 +671,8 @@ Item {
                         const copy = Object.assign({}, _requestedResolveIds);
                         copy[vidId] = true;
                         _requestedResolveIds = copy;
-                        hookRoot.resolveVideoBridgeRequested(vidId);
+                        const scr = tabRoot.targetScreenName ? String(tabRoot.targetScreenName) : "";
+                        hookRoot.resolveVideoBridgeRequested(vidId, scr);
                     }
                     return;
                 }
