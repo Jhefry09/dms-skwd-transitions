@@ -3142,6 +3142,10 @@ def video_bridges_dir(data_dir: Path | None = None) -> Path:
 
 
 VIDEO_BRIDGE_SESSION_DIR = ".dms-skwd-video-bridges"
+ALIAS_TEMP_DIR_PREFIX = ".dms-skwd-alias-"
+ALIAS_TEMP_MAX_AGE_SECONDS = 3600
+ALIAS_TEMP_MARKER_NAME = ".dms-skwd-owner"
+ALIAS_TEMP_MARKER_CONTENT = b"dms-skwd-transitions alias temp\n"
 
 
 class _VideoBridgeSession(NamedTuple):
@@ -3321,24 +3325,119 @@ def _write_pending_session(
         return False
 
 
-def _create_alias_temp(master: Path, alias_path: Path) -> tuple[Path | None, str, str]:
-    try:
-        tmp_fd, tmp_name = tempfile.mkstemp(prefix=".dms-skwd-alias-", dir=str(alias_path.parent))
-        os.close(tmp_fd)
-        tmp_path = Path(tmp_name)
-        shutil.copy2(master, tmp_path)
-        identity = _file_identity(tmp_path)
-        content_hash = _file_sha256(tmp_path)
-        if not identity or not content_hash:
-            tmp_path.unlink(missing_ok=True)
-            return None, "", ""
-        return tmp_path, identity, content_hash
-    except OSError:
+def _discard_alias_temp(tmp_path: Path | None, tmp_fd: int | None) -> None:
+    if tmp_fd is not None and tmp_fd >= 0:
         try:
-            tmp_path.unlink(missing_ok=True)
-        except (OSError, UnboundLocalError):
+            os.close(tmp_fd)
+        except OSError:
             pass
-        return None, "", ""
+    if tmp_path is None:
+        return
+    for path in (tmp_path, tmp_path.parent / ALIAS_TEMP_MARKER_NAME):
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+    if not tmp_path.parent.name.startswith(ALIAS_TEMP_DIR_PREFIX):
+        return
+    try:
+        tmp_path.parent.rmdir()
+    except OSError:
+        pass
+
+
+def _cleanup_stale_alias_temp_dirs(
+    parent: Path,
+    *,
+    now: float | None = None,
+) -> None:
+    try:
+        entries = list(parent.iterdir())
+    except OSError:
+        return
+    current = time.time() if now is None else now
+    for entry in entries:
+        try:
+            if not entry.name.startswith(ALIAS_TEMP_DIR_PREFIX) or entry.is_symlink() or not entry.is_dir():
+                continue
+            st = entry.lstat()
+            if st.st_uid != os.geteuid() or stat.S_IMODE(st.st_mode) != 0o700:
+                continue
+            if current - st.st_mtime < ALIAS_TEMP_MAX_AGE_SECONDS:
+                continue
+            marker = entry / ALIAS_TEMP_MARKER_NAME
+            if marker.is_symlink() or not marker.is_file():
+                continue
+            marker_stat = marker.lstat()
+            if (
+                marker_stat.st_uid != os.geteuid()
+                or stat.S_IMODE(marker_stat.st_mode) != 0o600
+                or marker_stat.st_size != len(ALIAS_TEMP_MARKER_CONTENT)
+            ):
+                continue
+            if marker.read_bytes() != ALIAS_TEMP_MARKER_CONTENT:
+                continue
+            shutil.rmtree(entry)
+        except OSError:
+            continue
+
+
+def _create_alias_temp(master: Path, alias_path: Path) -> tuple[Path | None, int, str, str]:
+    tmp_path: Path | None = None
+    tmp_fd: int | None = None
+    try:
+        tmp_dir = Path(
+            tempfile.mkdtemp(
+                prefix=ALIAS_TEMP_DIR_PREFIX,
+                dir=str(alias_path.parent),
+            )
+        )
+        tmp_path = tmp_dir / "poster.jpg"
+        tmp_fd = os.open(
+            tmp_path,
+            os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+        )
+        marker_fd = os.open(
+            tmp_dir / ALIAS_TEMP_MARKER_NAME,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+        )
+        try:
+            marker = memoryview(ALIAS_TEMP_MARKER_CONTENT)
+            while marker:
+                written = os.write(marker_fd, marker)
+                if written <= 0:
+                    raise OSError("Short write while marking video bridge alias temp")
+                marker = marker[written:]
+        finally:
+            os.close(marker_fd)
+        with master.open("rb") as src:
+            while True:
+                chunk = src.read(1024 * 1024)
+                if not chunk:
+                    break
+                view = memoryview(chunk)
+                while view:
+                    written = os.write(tmp_fd, view)
+                    if written <= 0:
+                        raise OSError("Short write while preparing video bridge alias")
+                    view = view[written:]
+        st = os.fstat(tmp_fd)
+        identity = f"{st.st_dev}:{st.st_ino}"
+        digest = hashlib.sha256()
+        os.lseek(tmp_fd, 0, os.SEEK_SET)
+        while True:
+            chunk = os.read(tmp_fd, 1024 * 1024)
+            if not chunk:
+                break
+            digest.update(chunk)
+        content_hash = digest.hexdigest()
+        os.lseek(tmp_fd, 0, os.SEEK_SET)
+        return tmp_path, tmp_fd, identity, content_hash
+    except OSError:
+        _discard_alias_temp(tmp_path, tmp_fd)
+        return None, -1, "", ""
 
 
 def _link_alias_no_overwrite(tmp_path: Path, alias_path: Path) -> bool:
@@ -3383,6 +3482,7 @@ def _video_bridge_session_path(
         if len(alias_name.encode("utf-8")) > 240:
             return _master_session(master)
         alias_path = source_dir / alias_name
+        _cleanup_stale_alias_temp_dirs(source_dir)
         base_entry = dict(entry) if isinstance(entry, dict) else {}
         if not base_entry:
             base_entry = load_video_bridge_index(data_dir).get(video_id, {})
@@ -3420,7 +3520,7 @@ def _video_bridge_session_path(
                 warning="Video bridge index entry unavailable",
             )
 
-        tmp_path, identity, content_hash = _create_alias_temp(Path(master), alias_path)
+        tmp_path, tmp_fd, identity, content_hash = _create_alias_temp(Path(master), alias_path)
         if tmp_path is None:
             return _master_session(
                 master,
@@ -3443,6 +3543,23 @@ def _video_bridge_session_path(
                 )
             if not _link_alias_no_overwrite(tmp_path, alias_path):
                 return _master_session(master)
+            try:
+                linked = os.stat(alias_path, follow_symlinks=False)
+                created = os.fstat(tmp_fd)
+            except OSError:
+                return _master_session(
+                    master,
+                    index_persisted=False,
+                    warning="Could not verify published video bridge alias",
+                    pending_blocked=True,
+                )
+            if (linked.st_dev, linked.st_ino) != (created.st_dev, created.st_ino):
+                return _master_session(
+                    master,
+                    index_persisted=False,
+                    warning="Video bridge alias changed during publication",
+                    pending_blocked=True,
+                )
             return _VideoBridgeSession(
                 path=str(alias_path),
                 identity=identity,
@@ -3450,10 +3567,7 @@ def _video_bridge_session_path(
                 is_alias=True,
             )
         finally:
-            try:
-                tmp_path.unlink(missing_ok=True)
-            except OSError:
-                pass
+            _discard_alias_temp(tmp_path, tmp_fd)
     except (OSError, RuntimeError):
         return _master_session(master)
 

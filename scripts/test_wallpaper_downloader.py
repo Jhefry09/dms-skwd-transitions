@@ -6176,6 +6176,82 @@ class CodeRabbitAuditFixesTests(unittest.TestCase):
             self.assertFalse(resolved["session_path_is_alias"])
             self.assertFalse(alias.exists())
 
+    def test_video_bridge_alias_temp_does_not_follow_replaced_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "data"
+            wallpapers = root / "wallpapers"
+            wallpapers.mkdir()
+            video = wallpapers / "clip.mp4"
+            victim = root / "victim.txt"
+            victim.write_bytes(b"ORIGINAL")
+            real_copy2 = wd.shutil.copy2
+
+            def replace_temp_path(src, dst):
+                path = Path(dst)
+                path.unlink(missing_ok=True)
+                path.symlink_to(victim)
+                return real_copy2(src, dst)
+
+            with mock.patch.object(wd.shutil, "copy2", side_effect=replace_temp_path):
+                self._prepare_video_bridge_fixture(root, video, data_dir)
+
+            self.assertEqual(victim.read_bytes(), b"ORIGINAL")
+
+    def test_video_bridge_alias_temp_uses_private_directory_and_cleans_up(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            master = root / "master.jpg"
+            master.write_bytes(b"master")
+            alias = root / "clip.mp4.jpg"
+
+            tmp_path, tmp_fd, identity, content_hash = wd._create_alias_temp(master, alias)
+            self.assertIsNotNone(tmp_path)
+            try:
+                self.assertEqual(tmp_path.parent.parent, root)
+                self.assertTrue(tmp_path.parent.name.startswith(wd.ALIAS_TEMP_DIR_PREFIX))
+                self.assertEqual(stat.S_IMODE(tmp_path.parent.stat().st_mode), 0o700)
+                self.assertEqual(wd._file_identity(tmp_path), identity)
+                self.assertEqual(wd._file_sha256(tmp_path), content_hash)
+            finally:
+                wd._discard_alias_temp(tmp_path, tmp_fd)
+
+            self.assertFalse(tmp_path.parent.exists())
+
+    def test_video_bridge_stale_alias_temp_cleanup_is_conservative(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            now = 2_000_000_000.0
+            stale = root / f"{wd.ALIAS_TEMP_DIR_PREFIX}stale"
+            stale.mkdir(mode=0o700)
+            (stale / "poster.jpg").write_bytes(b"stale")
+            marker = stale / wd.ALIAS_TEMP_MARKER_NAME
+            marker.write_bytes(wd.ALIAS_TEMP_MARKER_CONTENT)
+            marker.chmod(0o600)
+            old = now - wd.ALIAS_TEMP_MAX_AGE_SECONDS - 1
+            os.utime(stale, (old, old))
+            impostor = root / f"{wd.ALIAS_TEMP_DIR_PREFIX}impostor"
+            impostor.mkdir(mode=0o700)
+            (impostor / "poster.jpg").write_bytes(b"keep")
+            os.utime(impostor, (old, old))
+            recent = root / f"{wd.ALIAS_TEMP_DIR_PREFIX}recent"
+            recent.mkdir(mode=0o700)
+            recent_time = now - 10
+            os.utime(recent, (recent_time, recent_time))
+            target = root / "target"
+            target.mkdir()
+            (target / "keep.txt").write_bytes(b"keep")
+            link = root / f"{wd.ALIAS_TEMP_DIR_PREFIX}link"
+            link.symlink_to(target, target_is_directory=True)
+
+            wd._cleanup_stale_alias_temp_dirs(root, now=now)
+
+            self.assertFalse(stale.exists())
+            self.assertTrue(impostor.exists())
+            self.assertTrue(recent.exists())
+            self.assertTrue(link.is_symlink())
+            self.assertEqual((target / "keep.txt").read_bytes(), b"keep")
+
 
 class QmlLifecycleSourceTests(unittest.TestCase):
     def test_disable_clears_video_bridge_session_marks(self) -> None:

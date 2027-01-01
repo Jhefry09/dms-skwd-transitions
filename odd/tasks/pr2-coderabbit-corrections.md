@@ -1,6 +1,7 @@
 # PR #2 CodeRabbit Corrections
 
-Branch: `fix/video-bridge-cycling-folder` | Base: `1a0749f` | Risk: item 1 (alias operations can delete/replace user files), item 3 (shared DMS/settings behavior), item 4 (cleanup/apply concurrency), item 6 (QML runtime behavior lacks automated coverage)
+Branch: `fix/video-bridge-cycling-folder` | Base: `1a0749f` | Delivery: existing PR #2; no push/PR without a user decision
+Test runner: `python3 scripts/test_wallpaper_downloader.py -q` | Risk: items 1, 2, 3, 4, 6 | Forecast: 6 work units, about 1,100 authored changed lines
 
 ## Specs
 
@@ -24,6 +25,20 @@ Branch: `fix/video-bridge-cycling-folder` | Base: `1a0749f` | Risk: item 1 (alia
 - **S18 — Disable clears session marks** (CodeRabbit comment): “Restablece la marca junto con las demás cachés de trabajo cancelado:” / “`root._videoBridgeSessionChecked = ({});`”
 - **S19 — Alias publication and resolution hardening** (CodeRabbit architecture findings): “El directorio de origen y la caché dejan de aislar el contenido del póster cuando la publicación usa un enlace duro.” / “La biblioteca puede conservar un alias que el plugin ya no puede recuperar ni retirar automáticamente.” / “Recuperar la publicación de alias no basta para preservar este uso: la consulta del original no necesita que la escritura tenga éxito.”
 - **S20 — Follow-up verification**: Add and run focused regression checks named by S16-S19; run the full Python suite, QML/static checks available on the host, `git diff --check`, independent high-risk verification, and native review of the resulting work-unit commits.
+- **S21 — Full correction plan request**: “genera un plan de correccion para todo”
+- **S22 — Execution authorization**: “ejecuta”
+- **S23 — Temporary descriptor race**: “Escribe el póster mediante el descriptor de `mkstemp`, no mediante la ruta temporal.”
+- **S24 — Interrupted temporary cleanup**: “Una preparación interrumpida todavía puede dejar archivos que el usuario debe retirar de la biblioteca.”
+- **S25 — Concurrent alias ownership**: “Dos solicitudes para el mismo vídeo pueden dejar un JPG publicado que el plugin ya no reconoce como propio.”
+- **S26 — Source metadata persistence**: “Persiste los metadatos del vídeo aunque la sesión no cambie.”
+- **S27 — Cached prepare write tolerance**: “Reutilizar un maestro válido ahora puede fallar para skwd-paper aunque el vídeo, el maestro y el índice sigan legibles.”
+- **S28 — Inode-independent assertions**: “Evita que la prueba dependa de que cambie el inode.”
+- **S29 — Cached-branch coverage**: “Ejecuta la segunda preparación sin reescribir el vídeo.”
+- **S30 — Discarded resolution mark**: “No conserves la marca de una resolución descartada.”
+- **S31 — Backend-bound migration**: “Invalida la migración cuando cambie el backend.”
+- **S32 — Monitor-scoped DankDash result**: “DankDash puede perder el resultado de una consulta válida para su monitor aunque Python haya encontrado el original y no haya fallado ninguna escritura.”
+- **S33 — Read-only DankDash query**: “Consultar el fondo en DankDash puede publicar en la biblioteca el nombre y una imagen del vídeo sin aplicar ningún fondo.”
+- **S34 — Closure verification**: Run focused RED/GREEN checks per unit, the full Python suite, py_compile, the Node QML regression harness, `git diff --check`, applicable QML lint/normalized-copy checks, and independent high-risk verification. RDD is off, so no native review is started; DMS runtime scenarios remain explicit manual checks when no runner can load the plugin.
 
 ## Tasks
 
@@ -36,6 +51,12 @@ Branch: `fix/video-bridge-cycling-folder` | Base: `1a0749f` | Risk: item 1 (alia
 - [x] **T7** (S15-S17, S19-S20) | Route: parent inline after two unusable worker attempts | Add race/metadata/isolation tests; make alias publication no-overwrite, persist created-or-validated metadata, use conservative cleanup, and add pending recovery plus best-effort resolve persistence. | Commit: `701411f`
 - [x] **T8** (S15, S18, S20) | Route: parent inline | Reset video-bridge session marks when the plugin is disabled and add the available QML regression/static coverage. | Commit: `2d0d305`
 - [x] **T9** (S20) | Route: parent inline + isolated `gentle-ai-verify` | Integrate, run focused/full checks, independently verify the high-risk candidate, and record evidence. RDD was off, so native review was not run. | Commit: `docs(odd): record T7-T9 verification evidence` (this docs commit)
+- [ ] **T10** (S23-S24) | Route: parent inline after worker `mycliyhh-4-j41p` returned partial with no recoverable worktree changes | Create private same-filesystem temp storage, descriptor-bound writes/metadata/hash, no-overwrite publication, and conservative stale-temp cleanup with tests | Status: done (106/106, py_compile, diff check) | Commit: pending
+- [ ] **T11** (S25) | Route: parent inline (depends on T10 and shares Python state) | Serialize alias publication and final index mutation per video, cross-drain QML prepare/resolve queues, and prove the former orphan interleaving cannot occur | Status: in_progress | Commit: pending
+- [ ] **T12** (S26-S29) | Route: parent inline (depends on T11 and shares Python state) | Persist source metadata through the comparison, make cached preparation tolerate optional index-write failure, and remove inode/cache-fixture assumptions from tests | Status: pending | Commit: pending
+- [ ] **T13** (S30-S31) | Route: `gentle-ai-worker` (parallelism with T10; independent QML lifecycle, roughly 150+ lines with regression harness) | Mark only accepted resolutions, bind migration to backend generation, purge stale deferred work, and add a Node QML regression harness | Status: in_progress (fresh worker `mycna16u-6-sqmc`) | Commit: pending
+- [ ] **T14** (S32-S33) | Route: parent inline (depends on T12-T13 and shares Python/QML contracts) | Propagate DankDash monitor identity and split read-only query from explicit migration with backward-compatible request defaults | Status: pending | Commit: pending
+- [ ] **T15** (S21-S34) | Route: parent inline + `gentle-ai-verify` | Update user-facing docs, run full/differential checks, perform one independent high-risk verification, and record commits/evidence; RDD off means no native review | Status: pending | Commit: pending
 
 ## Log
 
@@ -55,3 +76,7 @@ Branch: `fix/video-bridge-cycling-folder` | Base: `1a0749f` | Risk: item 1 (alia
 - **L14** (2026-12-28): T7/T8 TDD evidence: the new regression set observed RED (5 failures + 2 errors) before implementation and GREEN after it. `701411f` contains the alias ownership/recovery implementation and T7 tests; `2d0d305` contains the QML reset and its source-level regression. Final local checks: Python 103/103 with host HOME, py_compile, `git diff --check`, disable-path structural check, and normalized-copy SkwdTransitions qmllint exit 0. DMS runtime remains unverified on this host.
 - **L15** (2026-12-28): Slice boundary: T7 is one cohesive high-risk commit of 693 authored changed lines (577 insertions + 116 deletions), exceeding the ~400-line guidance because publication, metadata, conservative cleanup, pending recovery, and their tests form one safety protocol; splitting would leave an unsafe intermediate state. T8 is a separate 14-line commit. The existing branch/PR remains the delivery vehicle; no push or new PR was requested or performed. Commit hook reports 9301 authored changed lines in 34 commits since origin/main.
 - **L16** (2026-12-28): Verification incident and final evidence: the first independent verifier detached the main worktree at the baseline and returned shifted S# mappings, so its verdict was rejected. The main branch was restored without losing the T7/T8 commits. A second `gentle-ai-verify` ran in disposable worktree `/tmp/dms-skwd-verify-2d0d305` at `2d0d305`, with no mutation of the main worktree: S16, S17, S18, S19 and the non-native S20 checks are Met, with no confirmed defects. Its observed checks were Python 103/103, py_compile, and `git diff --check 252e2d3..HEAD`; parent repeated Python 103/103, the committed diff check, and normalized-copy SkwdTransitions qmllint exit 0. The scratch worktree was removed. RDD is off, so native review was skipped and remains unrun, not approved. DMS runtime behavior remains manually unverified on this host.
+- **L17** (2027-01-01): User request: “genera un plan de correccion para todo”
+- **L18** (2027-01-01): User authorization: “ejecuta”. Execution starts at `46ad4ac` with a clean worktree. Baseline: Python 103/103 in 2.384s, py_compile OK, `git diff --check` OK; `python3 -m pytest` is unavailable (`No module named pytest`), so use unittest directly. RDD is off (global), so no native review is started. Route: T10 and T13 launch together under the parallelism writer trigger with disjoint edit surfaces; T11/T12/T14 remain inline because they depend on earlier units and share Python/QML state; T15 closes integration and independent verification.
+- **L19** (2027-01-01): T13 worker `mycliyhj-5-kc61` returned `partial` with no files changed, no tests, and no validation after reporting that exact QML edit anchors could not be found. It also reported a model stream error. No code or test failure was observed. Relaunch T13 with a fresh bounded handoff that requires reading current regions and using small unique edits; preserve T10's independent work.
+- **L20** (2027-01-01): T10 worker `mycliyhh-4-j41p` returned `partial` after about 53 minutes; its reported Python edits did not exist in the parent worktree, no commit existed, and its scratch directory had been removed. Parent reimplemented T10 inline. RED: the new symlink-victim test failed and the two private-temp tests errored against baseline. GREEN: `_create_alias_temp` now uses a same-filesystem 0700 directory, O_NOFOLLOW descriptor I/O, descriptor identity/hash, marker-validated stale cleanup, no-overwrite link plus inode verification; normal cleanup removes private temp state. Focused tests passed, full suite 106/106 in 2.304s, py_compile OK, `git diff --check` OK. T10 complete; T11 in progress.
