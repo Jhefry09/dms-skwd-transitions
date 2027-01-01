@@ -3254,6 +3254,29 @@ def _classify_session_alias(
     return "replace"
 
 
+def _select_session_alias(
+    source: Path,
+    video_id: str,
+    master_path: Path,
+    data_dir: Path | None = None,
+) -> tuple[Path, str]:
+    base_alias = source.parent / f"{source.name} [vid-{video_id}].jpg"
+    action = _classify_session_alias(base_alias, master_path, data_dir)
+    if action in ("create", "reuse"):
+        return base_alias, action
+
+    digest = _file_sha256(master_path)
+    for index in range(100):
+        suffix = digest[:12] if index == 0 else f"{digest[:12]}-{index}"
+        candidate = source.parent / f"{source.name} [{suffix}] [vid-{video_id}].jpg"
+        if len(candidate.name.encode("utf-8")) > 240:
+            break
+        action = _classify_session_alias(candidate, master_path, data_dir)
+        if action in ("create", "reuse"):
+            return candidate, action
+    return base_alias, "refuse"
+
+
 def _master_session(
     master: str,
     *,
@@ -3285,7 +3308,11 @@ def _recover_pending_session(
     identity = str(pending.get("identity") or "")
     content_hash = str(pending.get("content_hash") or "")
     recovered = False
-    if str(pending_path) == str(expected_alias) and identity and content_hash:
+    pending_matches = (
+        pending_path.parent == expected_alias.parent
+        and _extract_video_bridge_id_from_stem(pending_path.stem) == video_id
+    )
+    if pending_matches and identity and content_hash:
         try:
             if (
                 pending_path.is_file()
@@ -3601,7 +3628,12 @@ def _video_bridge_session_path(
                 pending_blocked=True,
             )
 
-        action = _classify_session_alias(alias_path, Path(master), data_dir)
+        alias_path, action = _select_session_alias(
+            source,
+            video_id,
+            Path(master),
+            data_dir,
+        )
         if action == "reuse":
             registered = _registered_session_entry(alias_path, Path(master), data_dir)
             if registered is None:
@@ -3612,7 +3644,7 @@ def _video_bridge_session_path(
                 content_hash=str(registered.get("session_content_hash") or ""),
                 is_alias=True,
             )
-        if action in ("refuse", "replace"):
+        if action != "create":
             return _master_session(master)
         if not base_entry:
             return _master_session(
@@ -3728,7 +3760,7 @@ def _video_bridge_session_transaction(
     try:
         lock = _locked_file(video_bridge_session_lock_path(video_id, data_dir))
         lock.__enter__()
-    except PermissionError:
+    except OSError:
         if not allow_unavailable:
             raise
         yield False
