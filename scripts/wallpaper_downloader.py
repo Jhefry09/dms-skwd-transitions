@@ -3158,6 +3158,15 @@ class _VideoBridgeSession(NamedTuple):
     pending_blocked: bool = False
 
 
+class _AliasTempWorkspace(NamedTuple):
+    dir_name: str
+    dir_fd: int
+    identity: tuple[int, int]
+    parent_fd: int
+    marker_identity: tuple[int, int] | None = None
+    poster_identity: tuple[int, int] | None = None
+
+
 def _file_identity(path: str | Path) -> str:
     try:
         st = Path(path).stat()
@@ -3325,25 +3334,65 @@ def _write_pending_session(
         return False
 
 
-def _discard_alias_temp(tmp_path: Path | None, tmp_fd: int | None) -> None:
+def _discard_alias_temp(
+    tmp_fd: int | None,
+    workspace: _AliasTempWorkspace,
+) -> None:
+    """Remove only entries that still belong to the temp directory we created."""
+    poster_identity = workspace.poster_identity
     if tmp_fd is not None and tmp_fd >= 0:
+        try:
+            st = os.fstat(tmp_fd)
+            poster_identity = (st.st_dev, st.st_ino)
+        except OSError:
+            pass
         try:
             os.close(tmp_fd)
         except OSError:
             pass
-    if tmp_path is None:
-        return
-    for path in (tmp_path, tmp_path.parent / ALIAS_TEMP_MARKER_NAME):
+    try:
         try:
-            path.unlink(missing_ok=True)
+            dir_stat = os.fstat(workspace.dir_fd)
+        except OSError:
+            return
+        if (dir_stat.st_dev, dir_stat.st_ino) != workspace.identity:
+            return
+        for name, expected_identity in (
+            ("poster.jpg", poster_identity),
+            (ALIAS_TEMP_MARKER_NAME, workspace.marker_identity),
+        ):
+            if expected_identity is None:
+                continue
+            try:
+                entry_stat = os.stat(
+                    name,
+                    dir_fd=workspace.dir_fd,
+                    follow_symlinks=False,
+                )
+                if (entry_stat.st_dev, entry_stat.st_ino) != expected_identity:
+                    continue
+                os.unlink(name, dir_fd=workspace.dir_fd)
+            except OSError:
+                pass
+    finally:
+        try:
+            os.close(workspace.dir_fd)
         except OSError:
             pass
-    if not tmp_path.parent.name.startswith(ALIAS_TEMP_DIR_PREFIX):
-        return
-    try:
-        tmp_path.parent.rmdir()
-    except OSError:
-        pass
+        try:
+            dir_stat = os.stat(
+                workspace.dir_name,
+                dir_fd=workspace.parent_fd,
+                follow_symlinks=False,
+            )
+            if (dir_stat.st_dev, dir_stat.st_ino) == workspace.identity:
+                os.rmdir(workspace.dir_name, dir_fd=workspace.parent_fd)
+        except OSError:
+            pass
+        try:
+            os.close(workspace.parent_fd)
+        except OSError:
+            pass
 
 
 def _cleanup_stale_alias_temp_dirs(
@@ -3382,28 +3431,60 @@ def _cleanup_stale_alias_temp_dirs(
             continue
 
 
-def _create_alias_temp(master: Path, alias_path: Path) -> tuple[Path | None, int, str, str]:
+def _create_alias_temp(
+    master: Path,
+    alias_path: Path,
+) -> tuple[Path | None, int, str, str, _AliasTempWorkspace | None]:
     tmp_path: Path | None = None
     tmp_fd: int | None = None
+    workspace: _AliasTempWorkspace | None = None
     try:
-        tmp_dir = Path(
-            tempfile.mkdtemp(
-                prefix=ALIAS_TEMP_DIR_PREFIX,
-                dir=str(alias_path.parent),
-            )
+        parent_fd = os.open(
+            alias_path.parent,
+            os.O_RDONLY | getattr(os, "O_DIRECTORY", 0),
         )
-        tmp_path = tmp_dir / "poster.jpg"
+        workspace = _AliasTempWorkspace("", -1, (0, 0), parent_fd)
+        for _ in range(100):
+            dir_name = f"{ALIAS_TEMP_DIR_PREFIX}{hashlib.sha256(os.urandom(32)).hexdigest()[:16]}"
+            try:
+                os.mkdir(dir_name, 0o700, dir_fd=parent_fd)
+                break
+            except FileExistsError:
+                continue
+        else:
+            raise OSError("Could not allocate video bridge alias temp directory")
+        dir_fd = os.open(
+            dir_name,
+            os.O_RDONLY
+            | getattr(os, "O_DIRECTORY", 0)
+            | getattr(os, "O_NOFOLLOW", 0),
+            dir_fd=parent_fd,
+        )
+        dir_stat = os.fstat(dir_fd)
+        workspace = _AliasTempWorkspace(
+            dir_name=dir_name,
+            dir_fd=dir_fd,
+            identity=(dir_stat.st_dev, dir_stat.st_ino),
+            parent_fd=parent_fd,
+        )
+        tmp_path = alias_path.parent / dir_name / "poster.jpg"
         tmp_fd = os.open(
-            tmp_path,
+            "poster.jpg",
             os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
             0o600,
+            dir_fd=dir_fd,
         )
         marker_fd = os.open(
-            tmp_dir / ALIAS_TEMP_MARKER_NAME,
+            ALIAS_TEMP_MARKER_NAME,
             os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
             0o600,
+            dir_fd=dir_fd,
         )
         try:
+            marker_stat = os.fstat(marker_fd)
+            workspace = workspace._replace(
+                marker_identity=(marker_stat.st_dev, marker_stat.st_ino)
+            )
             marker = memoryview(ALIAS_TEMP_MARKER_CONTENT)
             while marker:
                 written = os.write(marker_fd, marker)
@@ -3425,6 +3506,7 @@ def _create_alias_temp(master: Path, alias_path: Path) -> tuple[Path | None, int
                     view = view[written:]
         st = os.fstat(tmp_fd)
         identity = f"{st.st_dev}:{st.st_ino}"
+        workspace = workspace._replace(poster_identity=(st.st_dev, st.st_ino))
         digest = hashlib.sha256()
         os.lseek(tmp_fd, 0, os.SEEK_SET)
         while True:
@@ -3434,15 +3516,34 @@ def _create_alias_temp(master: Path, alias_path: Path) -> tuple[Path | None, int
             digest.update(chunk)
         content_hash = digest.hexdigest()
         os.lseek(tmp_fd, 0, os.SEEK_SET)
-        return tmp_path, tmp_fd, identity, content_hash
+        return tmp_path, tmp_fd, identity, content_hash, workspace
     except OSError:
-        _discard_alias_temp(tmp_path, tmp_fd)
-        return None, -1, "", ""
+        if workspace is not None:
+            _discard_alias_temp(tmp_fd, workspace)
+        return None, -1, "", "", None
 
 
-def _link_alias_no_overwrite(tmp_path: Path, alias_path: Path) -> bool:
+def _link_alias_no_overwrite(
+    alias_path: Path,
+    workspace: _AliasTempWorkspace,
+) -> bool:
     try:
-        os.link(tmp_path, alias_path)
+        if workspace.poster_identity is None:
+            return False
+        source_stat = os.stat(
+            "poster.jpg",
+            dir_fd=workspace.dir_fd,
+            follow_symlinks=False,
+        )
+        if (source_stat.st_dev, source_stat.st_ino) != workspace.poster_identity:
+            return False
+        os.link(
+            "poster.jpg",
+            alias_path.name,
+            src_dir_fd=workspace.dir_fd,
+            dst_dir_fd=workspace.parent_fd,
+            follow_symlinks=False,
+        )
         return True
     except OSError:
         return False
@@ -3520,8 +3621,8 @@ def _video_bridge_session_path(
                 warning="Video bridge index entry unavailable",
             )
 
-        tmp_path, tmp_fd, identity, content_hash = _create_alias_temp(Path(master), alias_path)
-        if tmp_path is None:
+        tmp_path, tmp_fd, identity, content_hash, workspace = _create_alias_temp(Path(master), alias_path)
+        if tmp_path is None or workspace is None:
             return _master_session(
                 master,
                 index_persisted=False,
@@ -3541,10 +3642,10 @@ def _video_bridge_session_path(
                     index_persisted=False,
                     warning="Could not journal video bridge alias",
                 )
-            if not _link_alias_no_overwrite(tmp_path, alias_path):
+            if not _link_alias_no_overwrite(alias_path, workspace):
                 return _master_session(master)
             try:
-                linked = os.stat(alias_path, follow_symlinks=False)
+                linked = os.stat(alias_path.name, dir_fd=workspace.parent_fd, follow_symlinks=False)
                 created = os.fstat(tmp_fd)
             except OSError:
                 return _master_session(
@@ -3567,7 +3668,7 @@ def _video_bridge_session_path(
                 is_alias=True,
             )
         finally:
-            _discard_alias_temp(tmp_path, tmp_fd)
+            _discard_alias_temp(tmp_fd, workspace)
     except (OSError, RuntimeError):
         return _master_session(master)
 
@@ -3621,9 +3722,24 @@ def video_bridge_session_lock_path(
 def _video_bridge_session_transaction(
     video_id: str,
     data_dir: Path | None = None,
+    *,
+    allow_unavailable: bool = False,
 ):
-    with _locked_file(video_bridge_session_lock_path(video_id, data_dir)):
-        yield
+    try:
+        lock = _locked_file(video_bridge_session_lock_path(video_id, data_dir))
+        lock.__enter__()
+    except PermissionError:
+        if not allow_unavailable:
+            raise
+        yield False
+        return
+    try:
+        yield True
+    except BaseException as exc:
+        lock.__exit__(type(exc), exc, exc.__traceback__)
+        raise
+    else:
+        lock.__exit__(None, None, None)
 
 
 VIDEO_BRIDGE_STEM_RE = re.compile(
@@ -3743,22 +3859,34 @@ def prepare_video_bridge(
         and cached.get("size") == st.st_size
         and Path(str(cached.get("bridge_path") or "")).is_file()
     ):
-        with _video_bridge_session_transaction(video_id, data_dir):
-            latest = load_video_bridge_index(data_dir).get(video_id, cached)
-            session = _video_bridge_session_path(
-                real_path,
-                str(cached.get("bridge_path") or ""),
-                data_dir=data_dir,
-                entry=latest,
-            )
-            latest = load_video_bridge_index(data_dir).get(video_id, latest)
-            persisted = _apply_session_result(
-                video_id,
-                latest,
-                session,
-                data_dir=data_dir,
-                suppress_errors=True,
-            )
+        with _video_bridge_session_transaction(
+            video_id,
+            data_dir,
+            allow_unavailable=True,
+        ) as lock_acquired:
+            if not lock_acquired:
+                session = _master_session(
+                    str(cached.get("bridge_path") or ""),
+                    index_persisted=False,
+                    warning="Video bridge session lock unavailable",
+                )
+                persisted = False
+            else:
+                latest = load_video_bridge_index(data_dir).get(video_id, cached)
+                session = _video_bridge_session_path(
+                    real_path,
+                    str(cached.get("bridge_path") or ""),
+                    data_dir=data_dir,
+                    entry=latest,
+                )
+                latest = load_video_bridge_index(data_dir).get(video_id, latest)
+                persisted = _apply_session_result(
+                    video_id,
+                    latest,
+                    session,
+                    data_dir=data_dir,
+                    suppress_errors=True,
+                )
         if not persisted:
             session = _master_session(
                 str(cached.get("bridge_path") or ""),

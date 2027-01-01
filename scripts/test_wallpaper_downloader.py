@@ -6167,6 +6167,46 @@ class CodeRabbitAuditFixesTests(unittest.TestCase):
             self.assertEqual(again["session_path"], res["bridge_path"])
             self.assertFalse(again["session_path_is_alias"])
 
+    def test_video_bridge_cached_prepare_survives_lock_acquisition_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "data"
+            wallpapers = root / "wallpapers"
+            wallpapers.mkdir()
+            video = wallpapers / "clip.mp4"
+            res = self._prepare_video_bridge_fixture(root, video, data_dir)
+            index_before = wd.video_bridge_index_path(data_dir).read_bytes()
+            library_before = sorted(path.name for path in wallpapers.iterdir())
+
+            def fail_ffmpeg(*args, **kwargs):
+                raise AssertionError("cached prepare must not execute ffmpeg")
+
+            with mock.patch.object(
+                wd,
+                "_locked_file",
+                side_effect=PermissionError("read-only locks"),
+            ):
+                with mock.patch.object(
+                    wd,
+                    "_video_bridge_session_path",
+                    side_effect=AssertionError("session mutation requires the lock"),
+                ):
+                    again = wd.prepare_video_bridge(
+                        str(video),
+                        data_dir=data_dir,
+                        which=lambda name: "/usr/bin/ffmpeg" if name == "ffmpeg" else None,
+                        run_cmd=fail_ffmpeg,
+                    )
+
+            self.assertTrue(again["cached"])
+            self.assertFalse(again["index_persisted"])
+            self.assertTrue(again["warning"])
+            self.assertEqual(again["session_path"], res["bridge_path"])
+            self.assertFalse(again["session_path_is_alias"])
+            self.assertEqual(wd.video_bridge_index_path(data_dir).read_bytes(), index_before)
+            self.assertEqual(sorted(path.name for path in wallpapers.iterdir()), library_before)
+            self.assertEqual(again["warning"], "Video bridge session lock unavailable")
+
     def test_video_bridge_query_does_not_create_alias_or_write_index(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -6339,20 +6379,41 @@ class CodeRabbitAuditFixesTests(unittest.TestCase):
             wallpapers = root / "wallpapers"
             wallpapers.mkdir()
             video = wallpapers / "clip.mp4"
-            victim = root / "victim.txt"
-            victim.write_bytes(b"ORIGINAL")
-            real_copy2 = wd.shutil.copy2
+            victim_dir = root / "victim"
+            victim_dir.mkdir()
+            victim_poster = victim_dir / "poster.jpg"
+            victim_marker = victim_dir / wd.ALIAS_TEMP_MARKER_NAME
+            victim_poster.write_bytes(b"ORIGINAL POSTER")
+            victim_marker.write_bytes(b"ORIGINAL MARKER")
+            real_open = wd.os.open
+            real_write = wd.os.write
+            poster_fd = None
+            injected = False
 
-            def replace_temp_path(src, dst):
-                path = Path(dst)
-                path.unlink(missing_ok=True)
-                path.symlink_to(victim)
-                return real_copy2(src, dst)
+            def track_poster_fd(path, flags, *args, **kwargs):
+                nonlocal poster_fd
+                fd = real_open(path, flags, *args, **kwargs)
+                if Path(path).name == "poster.jpg":
+                    poster_fd = fd
+                return fd
 
-            with mock.patch.object(wd.shutil, "copy2", side_effect=replace_temp_path):
-                self._prepare_video_bridge_fixture(root, video, data_dir)
+            def replace_temp_dir(fd, data):
+                nonlocal injected
+                if fd == poster_fd and not injected:
+                    injected = True
+                    tmp_dir = Path(os.readlink(f"/proc/self/fd/{fd}")).parent
+                    tmp_dir.rename(tmp_dir.with_name(tmp_dir.name + ".original"))
+                    tmp_dir.symlink_to(victim_dir, target_is_directory=True)
+                return real_write(fd, data)
 
-            self.assertEqual(victim.read_bytes(), b"ORIGINAL")
+            with mock.patch.object(wd.os, "open", side_effect=track_poster_fd):
+                with mock.patch.object(wd.os, "write", side_effect=replace_temp_dir):
+                    res = self._prepare_video_bridge_fixture(root, video, data_dir)
+
+            self.assertTrue(injected)
+            self.assertTrue(res["session_path_is_alias"])
+            self.assertEqual(victim_poster.read_bytes(), b"ORIGINAL POSTER")
+            self.assertEqual(victim_marker.read_bytes(), b"ORIGINAL MARKER")
 
     def test_video_bridge_alias_temp_uses_private_directory_and_cleans_up(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -6361,8 +6422,8 @@ class CodeRabbitAuditFixesTests(unittest.TestCase):
             master.write_bytes(b"master")
             alias = root / "clip.mp4.jpg"
 
-            tmp_path, tmp_fd, identity, content_hash = wd._create_alias_temp(master, alias)
-            self.assertIsNotNone(tmp_path)
+            tmp_path, tmp_fd, identity, content_hash, workspace = wd._create_alias_temp(master, alias)
+            self.assertIsNotNone(workspace)
             try:
                 self.assertEqual(tmp_path.parent.parent, root)
                 self.assertTrue(tmp_path.parent.name.startswith(wd.ALIAS_TEMP_DIR_PREFIX))
@@ -6370,7 +6431,7 @@ class CodeRabbitAuditFixesTests(unittest.TestCase):
                 self.assertEqual(wd._file_identity(tmp_path), identity)
                 self.assertEqual(wd._file_sha256(tmp_path), content_hash)
             finally:
-                wd._discard_alias_temp(tmp_path, tmp_fd)
+                wd._discard_alias_temp(tmp_fd, workspace)
 
             self.assertFalse(tmp_path.parent.exists())
 
