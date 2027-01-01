@@ -3889,6 +3889,72 @@ def handle_video_bridge_prepare(
     )
 
 
+def _handle_video_bridge_resolve_query(
+    video_id: str,
+    *,
+    data_dir: Path | None = None,
+) -> dict[str, Any]:
+    entry = load_video_bridge_index(data_dir).get(video_id)
+    video_path_raw = str(entry.get("video_path") or "").strip() if isinstance(entry, dict) else ""
+    if not video_path_raw:
+        raise DownloaderError(f"Original video path not found for bridge ID {video_id}")
+    video_file = Path(video_path_raw).expanduser()
+    if not video_file.is_file():
+        raise DownloaderError(f"Original video file not found: {video_file}")
+    bridge_path = str(entry.get("bridge_path") or "").strip()
+    poster_available = bool(bridge_path and Path(bridge_path).is_file())
+    session_path = bridge_path if poster_available else ""
+    session_identity = ""
+    session_content_hash = ""
+    session_path_is_alias = False
+    if poster_available:
+        candidate = Path(str(entry.get("session_path") or "")).expanduser()
+        master = Path(bridge_path)
+        try:
+            if (
+                str(candidate) != str(master)
+                and candidate.is_file()
+                and not candidate.is_symlink()
+                and candidate.parent == video_file.resolve().parent
+                and _extract_video_bridge_id_from_stem(candidate.stem) == video_id
+                and _registered_session_entry_matches(entry, candidate, master)
+            ):
+                session_path = str(candidate)
+                session_identity = str(entry.get("session_identity") or "")
+                session_content_hash = str(entry.get("session_content_hash") or "")
+                session_path_is_alias = True
+        except OSError:
+            pass
+
+    legacy_session_path = ""
+    if bridge_path:
+        try:
+            legacy_dir = Path(video_path_raw).expanduser().resolve().parent / VIDEO_BRIDGE_SESSION_DIR
+            if legacy_dir.is_symlink() and legacy_dir.resolve() == video_bridges_dir(data_dir).resolve():
+                candidate = legacy_dir / Path(bridge_path).name
+                if candidate.is_file():
+                    legacy_session_path = str(candidate)
+        except OSError:
+            pass
+
+    return {
+        "type": "video_bridge_resolved",
+        "video_id": video_id,
+        "video_path": str(video_file.resolve()),
+        "bridge_path": bridge_path,
+        "master_bridge_dir": str(video_bridges_dir(data_dir)),
+        "poster_available": poster_available,
+        "session_path": session_path,
+        "session_path_is_alias": session_path_is_alias,
+        "session_identity": session_identity if session_path_is_alias else "",
+        "session_content_hash": session_content_hash if session_path_is_alias else "",
+        "legacy_session_path": legacy_session_path,
+        "index_persisted": True,
+        "warning": "",
+        "read_only": True,
+    }
+
+
 def handle_video_bridge_resolve(
     request: dict[str, Any],
     *,
@@ -3897,6 +3963,11 @@ def handle_video_bridge_resolve(
     video_id = str(request.get("video_id") or "").strip().lower()
     if not re.fullmatch(r"[0-9a-f]{8,16}", video_id):
         raise DownloaderError("Invalid video bridge ID")
+    mode = str(request.get("mode") or "migrate").strip().lower()
+    if mode not in ("query", "migrate"):
+        raise DownloaderError(f"Invalid video bridge resolve mode: {mode}")
+    if mode == "query":
+        return _handle_video_bridge_resolve_query(video_id, data_dir=data_dir)
     with _video_bridge_session_transaction(video_id, data_dir):
         entry = load_video_bridge_index(data_dir).get(video_id)
         video_path_raw = str(entry.get("video_path") or "").strip() if isinstance(entry, dict) else ""

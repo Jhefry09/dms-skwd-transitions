@@ -6167,6 +6167,65 @@ class CodeRabbitAuditFixesTests(unittest.TestCase):
             self.assertEqual(again["session_path"], res["bridge_path"])
             self.assertFalse(again["session_path_is_alias"])
 
+    def test_video_bridge_query_does_not_create_alias_or_write_index(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "data"
+            wallpapers = root / "wallpapers"
+            wallpapers.mkdir()
+            video = wallpapers / "clip.mp4"
+            res = self._prepare_video_bridge_fixture(root, video, data_dir)
+            alias = Path(res["session_path"])
+            alias.unlink()
+            index_before = wd.video_bridge_index_path(data_dir).read_bytes()
+            library_before = sorted(path.name for path in wallpapers.iterdir())
+
+            with mock.patch.object(
+                wd,
+                "save_video_bridge_entry",
+                side_effect=AssertionError("query must not write the index"),
+            ):
+                resolved = wd.handle_video_bridge_resolve(
+                    {"video_id": res["video_id"], "mode": "query"},
+                    data_dir=data_dir,
+                )
+
+            self.assertEqual(resolved["video_path"], str(video.resolve()))
+            self.assertTrue(resolved["poster_available"])
+            self.assertTrue(resolved["read_only"])
+            self.assertEqual(resolved["session_path"], res["bridge_path"])
+            self.assertFalse(resolved["session_path_is_alias"])
+            self.assertFalse(alias.exists())
+            self.assertEqual(wd.video_bridge_index_path(data_dir).read_bytes(), index_before)
+            self.assertEqual(sorted(path.name for path in wallpapers.iterdir()), library_before)
+
+    def test_video_bridge_query_returns_existing_alias_without_writing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "data"
+            wallpapers = root / "wallpapers"
+            wallpapers.mkdir()
+            video = wallpapers / "clip.mp4"
+            res = self._prepare_video_bridge_fixture(root, video, data_dir)
+            alias = Path(res["session_path"])
+            index_before = wd.video_bridge_index_path(data_dir).read_bytes()
+
+            with mock.patch.object(
+                wd,
+                "save_video_bridge_entry",
+                side_effect=AssertionError("query must not write the index"),
+            ):
+                resolved = wd.handle_video_bridge_resolve(
+                    {"video_id": res["video_id"], "mode": "query"},
+                    data_dir=data_dir,
+                )
+
+            self.assertTrue(resolved["session_path_is_alias"])
+            self.assertEqual(resolved["session_path"], str(alias))
+            self.assertEqual(resolved["session_identity"], wd._file_identity(alias))
+            self.assertEqual(resolved["session_content_hash"], wd._file_sha256(alias))
+            self.assertEqual(wd.video_bridge_index_path(data_dir).read_bytes(), index_before)
+
     def test_video_bridge_pending_session_recovers_only_matching_alias(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
