@@ -499,6 +499,7 @@ PluginComponent {
     property var _videoBridgeFailedPaths: ({})
     property var _videoBridgeGenByScreen: ({})
     property int _videoBridgeGlobalGen: 0
+    property int _videoBridgeBackendGeneration: 0
     property var _videoBridgeSourceById: ({})
     property var _videoResolveQueue: []
     property var _videoResolveCurrent: null
@@ -1330,6 +1331,14 @@ PluginComponent {
     }
 
     onVideoPlaybackBackendChanged: {
+        root._videoBridgeBackendGeneration += 1;
+        const generation = root._videoBridgeBackendGeneration;
+        root._deferredApplyQueue = root._deferredApplyQueue.filter(
+            e => e.backendGeneration === undefined || e.backendGeneration === generation
+        );
+        root._videoResolveQueue = root._videoResolveQueue.filter(
+            e => e.backendGeneration === undefined || e.backendGeneration === generation
+        );
         if (videoPlaybackBackend !== "skwd-paper") {
             root._videoBridgeQueue = root._videoBridgeQueue.filter(e => e.purpose === "power-poster");
             const toRestore = {};
@@ -1554,7 +1563,7 @@ PluginComponent {
             root._videoBridgeQueue = [];
             return;
         }
-        if (videoBridgeCleanupProc.running || videoBridgeProc.running || root._videoBridgeQueue.length === 0)
+        if (videoBridgeCleanupProc.running || videoResolveProc.running || videoBridgeProc.running || root._videoBridgeQueue.length === 0)
             return;
         const nextQueue = root._videoBridgeQueue.slice();
         const item = nextQueue.shift();
@@ -1588,7 +1597,9 @@ PluginComponent {
                 expectedVideoBridgeId: cleanId,
                 requireNonSkwdBackend: !markBridgeFailed,
                 expectedWallpaperPath: expectedPath,
-                expectedPerMonitor: expectedPerMonitor
+                expectedPerMonitor: expectedPerMonitor,
+                requiredBackend: root.videoPlaybackBackend,
+                backendGeneration: root._videoBridgeBackendGeneration
             });
             return;
         }
@@ -1600,24 +1611,34 @@ PluginComponent {
             markBridgeFailed: !!markBridgeFailed,
             applyAfterResolve: true,
             expectedPath: expectedPath,
-            expectedPerMonitor: expectedPerMonitor
+            expectedPerMonitor: expectedPerMonitor,
+            backendAtRequest: root.videoPlaybackBackend,
+            backendGeneration: root._videoBridgeBackendGeneration,
+            mode: "migrate"
         });
         root._videoResolveQueue = nextQueue;
         drainVideoResolveQueue();
     }
 
-    function resolveVideoBridgePathOnly(videoId, screenName, force, expectedPath, expectedPerMonitor) {
+    function resolveVideoBridgePathOnly(videoId, screenName, force, expectedPath, expectedPerMonitor, mode) {
         if (!root.enabled)
             return;
         const cleanId = String(videoId || "").toLowerCase();
         if (!cleanId)
             return;
         const scr = screenName || "";
+        const requestMode = mode === "query" ? "query" : "migrate";
         if (!force && root._videoBridgeSourceById[cleanId])
             return;
-        if (root._videoResolveCurrent && root._videoResolveCurrent.videoId === cleanId && root._videoResolveCurrent.screenName === scr)
+        if (root._videoResolveCurrent
+                && root._videoResolveCurrent.videoId === cleanId
+                && root._videoResolveCurrent.screenName === scr
+                && (root._videoResolveCurrent.mode || "migrate") === requestMode)
             return;
-        if (root._videoResolveQueue.some(e => e.videoId === cleanId && e.screenName === scr))
+        if (root._videoResolveQueue.some(e =>
+            e.videoId === cleanId
+            && e.screenName === scr
+            && (e.mode || "migrate") === requestMode))
             return;
         // Snapshot the exact selection and scope now; an omitted path is
         // resolved from the current monitor/global state, never left implicit.
@@ -1640,7 +1661,10 @@ PluginComponent {
             markBridgeFailed: false,
             applyAfterResolve: false,
             expectedPath: stripFileScheme(requestPath),
-            expectedPerMonitor: requestPerMonitor
+            expectedPerMonitor: requestPerMonitor,
+            backendAtRequest: root.videoPlaybackBackend,
+            backendGeneration: root._videoBridgeBackendGeneration,
+            mode: requestMode
         });
         root._videoResolveQueue = nextQueue;
         drainVideoResolveQueue();
@@ -1651,7 +1675,7 @@ PluginComponent {
             root._videoResolveQueue = [];
             return;
         }
-        if (videoBridgeCleanupProc.running || videoResolveProc.running || root._videoResolveQueue.length === 0)
+        if (videoBridgeCleanupProc.running || videoBridgeProc.running || videoResolveProc.running || root._videoResolveQueue.length === 0)
             return;
         const nextQueue = root._videoResolveQueue.slice();
         const item = nextQueue.shift();
@@ -1727,9 +1751,6 @@ PluginComponent {
             if (!root.isSessionBridgePath(wallpaperPath)) {
                 const sessionKey = screenName + "|" + vidId;
                 if (!root._videoBridgeSessionChecked[sessionKey]) {
-                    const checked = Object.assign({}, root._videoBridgeSessionChecked);
-                    checked[sessionKey] = true;
-                    root._videoBridgeSessionChecked = checked;
                     root.resolveVideoBridgePathOnly(vidId, screenName, true, wallpaperPath, SessionData.perMonitorWallpaper);
                 }
             }
@@ -1940,6 +1961,8 @@ PluginComponent {
             }
             Qt.callLater(() => {
                 root.drainVideoBridgeQueue();
+                root.drainVideoResolveQueue();
+                root.drainDeferredApplyQueue();
                 root.drainVideoBridgeCleanup();
             });
         }
@@ -1958,7 +1981,8 @@ PluginComponent {
             if (root._videoResolveCurrent) {
                 write(JSON.stringify({
                     action: "video_bridge_resolve",
-                    video_id: root._videoResolveCurrent.videoId
+                    video_id: root._videoResolveCurrent.videoId,
+                    mode: root._videoResolveCurrent.mode || "migrate"
                 }) + "\n");
             }
         }
@@ -1989,15 +2013,32 @@ PluginComponent {
                         root._videoBridgeSourceById = srcMap;
                         if (res.master_bridge_dir)
                             root._videoBridgeMasterDir = String(res.master_bridge_dir);
+                        const isQuery = (req.mode || "migrate") === "query";
                         const posterAvailable = res.poster_available === true;
                         const sessionPath = posterAvailable ? String(res.session_path || "") : "";
                         const masterPath = String(res.bridge_path || "");
                         const legacyPath = String(res.legacy_session_path || "");
-                        if (sessionPath && res.session_path_is_alias === true)
-                            root.rememberVideoBridgeSessionPath(req.videoId, sessionPath);
-                        if (legacyPath)
-                            root.rememberVideoBridgeLegacyPath(req.videoId, legacyPath);
+                        if (!isQuery) {
+                            if (sessionPath && res.session_path_is_alias === true)
+                                root.rememberVideoBridgeSessionPath(req.videoId, sessionPath);
+                            if (legacyPath)
+                                root.rememberVideoBridgeLegacyPath(req.videoId, legacyPath);
+                        }
                         if (req.applyAfterResolve === false) {
+                            if (isQuery)
+                                return;
+                            if (req.backendAtRequest !== undefined && req.backendGeneration !== undefined) {
+                                if (req.backendAtRequest !== root.videoPlaybackBackend
+                                        || req.backendGeneration !== root._videoBridgeBackendGeneration
+                                        || req.backendAtRequest !== "skwd-paper"
+                                        || root.effectiveVideoPolicy !== "allow")
+                                    return;
+                            }
+                            if (req.screenName) {
+                                const checked = Object.assign({}, root._videoBridgeSessionChecked);
+                                checked[req.screenName + "|" + req.videoId] = true;
+                                root._videoBridgeSessionChecked = checked;
+                            }
                             if (req.screenName && root.enabled) {
                                 const currentWp = root.resolveScreenWallpaper(req.screenName);
                                 const currentPath = root.stripFileScheme(currentWp);
@@ -2018,6 +2059,8 @@ PluginComponent {
                                         powerRestoreKey: "",
                                         expectedVideoBridgeId: req.videoId,
                                         requireNonSkwdBackend: false,
+                                        requiredBackend: "skwd-paper",
+                                        backendGeneration: req.backendGeneration,
                                         expectedWallpaperPath: req.expectedPath || "",
                                         expectedPerMonitor: req.expectedPerMonitor
                                     });
@@ -2090,6 +2133,8 @@ PluginComponent {
             root._videoResolveCurrent = null;
             Qt.callLater(() => {
                 root.drainVideoResolveQueue();
+                root.drainVideoBridgeQueue();
+                root.drainDeferredApplyQueue();
                 root.drainVideoBridgeCleanup();
             });
         }
@@ -4246,8 +4291,8 @@ PluginComponent {
                 downloaderModalLoader.item.hide();
             }
         }
-        function onResolveVideoBridgeRequested(videoId) {
-            root.resolveVideoBridgePathOnly(videoId);
+        function onResolveVideoBridgeRequested(videoId, screenName) {
+            root.resolveVideoBridgePathOnly(videoId, screenName || "", false, undefined, undefined, "query");
         }
     }
 
@@ -4359,6 +4404,8 @@ PluginComponent {
             expectedVideoBridgeId: String(entry.expectedVideoBridgeId || "").toLowerCase(),
             expectedWallpaperPath: entry.expectedWallpaperPath ? root.stripFileScheme(entry.expectedWallpaperPath) : "",
             requireNonSkwdBackend: !!entry.requireNonSkwdBackend,
+            requiredBackend: entry.requiredBackend || "",
+            backendGeneration: entry.backendGeneration,
             expectedPerMonitor: entry.expectedPerMonitor === undefined ? undefined : !!entry.expectedPerMonitor
         });
         root._deferredApplyQueue = nextQueue;
@@ -4378,6 +4425,14 @@ PluginComponent {
         const nextQueue = root._deferredApplyQueue.slice();
         const entry = nextQueue.shift();
         root._deferredApplyQueue = nextQueue;
+        if (entry.requiredBackend && entry.requiredBackend !== root.videoPlaybackBackend) {
+            Qt.callLater(() => root.drainDeferredApplyQueue());
+            return;
+        }
+        if (entry.backendGeneration !== undefined && entry.backendGeneration !== root._videoBridgeBackendGeneration) {
+            Qt.callLater(() => root.drainDeferredApplyQueue());
+            return;
+        }
         if (entry.expectedPerMonitor !== undefined && typeof SessionData !== "undefined"
                 && !!SessionData.perMonitorWallpaper !== entry.expectedPerMonitor) {
             Qt.callLater(() => root.drainDeferredApplyQueue());
