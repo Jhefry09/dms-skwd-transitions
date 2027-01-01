@@ -13,7 +13,10 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
+import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest import mock
 import urllib.error
@@ -6251,6 +6254,57 @@ class CodeRabbitAuditFixesTests(unittest.TestCase):
             self.assertTrue(recent.exists())
             self.assertTrue(link.is_symlink())
             self.assertEqual((target / "keep.txt").read_bytes(), b"keep")
+
+    def test_video_bridge_concurrent_resolves_are_serialized(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "data"
+            wallpapers = root / "wallpapers"
+            wallpapers.mkdir()
+            video = wallpapers / "clip.mp4"
+            res = self._prepare_video_bridge_fixture(root, video, data_dir)
+            alias = Path(res["session_path"])
+            alias.unlink()
+            index = wd.load_video_bridge_index(data_dir)
+            entry = dict(index[res["video_id"]])
+            for key in ("session_path", "session_identity", "session_content_hash"):
+                entry.pop(key, None)
+            wd.save_video_bridge_entry(res["video_id"], entry, data_dir=data_dir)
+
+            guard = threading.Lock()
+            active = 0
+            max_active = 0
+            real_helper = wd._video_bridge_session_path
+
+            def tracked_helper(*args, **kwargs):
+                nonlocal active, max_active
+                with guard:
+                    active += 1
+                    max_active = max(max_active, active)
+                try:
+                    time.sleep(0.05)
+                    return real_helper(*args, **kwargs)
+                finally:
+                    with guard:
+                        active -= 1
+
+            def resolve_once(_):
+                return wd.handle_video_bridge_resolve(
+                    {"video_id": res["video_id"]},
+                    data_dir=data_dir,
+                )
+
+            with mock.patch.object(wd, "_video_bridge_session_path", side_effect=tracked_helper):
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    results = list(pool.map(resolve_once, range(2)))
+
+            stored = wd.load_video_bridge_index(data_dir)[res["video_id"]]
+            self.assertEqual(max_active, 1)
+            self.assertTrue(all(item["session_path_is_alias"] for item in results))
+            self.assertTrue(alias.is_file())
+            self.assertEqual(stored["session_path"], str(alias))
+            self.assertEqual(stored["session_identity"], wd._file_identity(alias))
+            self.assertEqual(stored["session_content_hash"], wd._file_sha256(alias))
 
 
 class QmlLifecycleSourceTests(unittest.TestCase):

@@ -3610,6 +3610,22 @@ def video_bridge_index_path(data_dir: Path | None = None) -> Path:
     return plugin_data_dir(data_dir) / "video-bridge-index.json"
 
 
+def video_bridge_session_lock_path(
+    video_id: str,
+    data_dir: Path | None = None,
+) -> Path:
+    return plugin_data_dir(data_dir) / "locks" / f"video-bridge-{video_id}.lock"
+
+
+@contextmanager
+def _video_bridge_session_transaction(
+    video_id: str,
+    data_dir: Path | None = None,
+):
+    with _locked_file(video_bridge_session_lock_path(video_id, data_dir)):
+        yield
+
+
 VIDEO_BRIDGE_STEM_RE = re.compile(
     r"^(?:vid-([0-9a-f]{8,16})|.+ \[vid-([0-9a-f]{8,16})\])$",
     re.IGNORECASE,
@@ -3723,14 +3739,16 @@ def prepare_video_bridge(
         and cached.get("size") == st.st_size
         and Path(str(cached.get("bridge_path") or "")).is_file()
     ):
-        session = _video_bridge_session_path(
-            real_path,
-            str(cached.get("bridge_path") or ""),
-            data_dir=data_dir,
-            entry=cached,
-        )
-        latest = load_video_bridge_index(data_dir).get(video_id, cached)
-        persisted = _apply_session_result(video_id, latest, session, data_dir=data_dir)
+        with _video_bridge_session_transaction(video_id, data_dir):
+            latest = load_video_bridge_index(data_dir).get(video_id, cached)
+            session = _video_bridge_session_path(
+                real_path,
+                str(cached.get("bridge_path") or ""),
+                data_dir=data_dir,
+                entry=latest,
+            )
+            latest = load_video_bridge_index(data_dir).get(video_id, latest)
+            persisted = _apply_session_result(video_id, latest, session, data_dir=data_dir)
         index_persisted = bool(persisted and (session.index_persisted or not session.is_alias))
         warning = "" if persisted else (session.warning or "Failed to persist video bridge session metadata")
         return {
@@ -3796,26 +3814,28 @@ def prepare_video_bridge(
         except OSError:
             pass
 
-    base_entry = dict(cached) if isinstance(cached, dict) else {}
-    base_entry.update({
-        "video_path": real_path,
-        "bridge_path": str(bridge_path),
-        "mtime_ns": st.st_mtime_ns,
-        "size": st.st_size,
-    })
-    session = _video_bridge_session_path(
-        real_path,
-        str(bridge_path),
-        data_dir=data_dir,
-        entry=base_entry,
-    )
-    latest = load_video_bridge_index(data_dir).get(video_id)
-    if not isinstance(latest, dict):
-        latest = dict(base_entry)
-    else:
-        for key in ("video_path", "bridge_path", "mtime_ns", "size"):
-            latest[key] = base_entry[key]
-    persisted = _apply_session_result(video_id, latest, session, data_dir=data_dir)
+    with _video_bridge_session_transaction(video_id, data_dir):
+        latest = load_video_bridge_index(data_dir).get(video_id)
+        base_entry = dict(latest) if isinstance(latest, dict) else {}
+        base_entry.update({
+            "video_path": real_path,
+            "bridge_path": str(bridge_path),
+            "mtime_ns": st.st_mtime_ns,
+            "size": st.st_size,
+        })
+        session = _video_bridge_session_path(
+            real_path,
+            str(bridge_path),
+            data_dir=data_dir,
+            entry=base_entry,
+        )
+        latest = load_video_bridge_index(data_dir).get(video_id)
+        if not isinstance(latest, dict):
+            latest = dict(base_entry)
+        else:
+            for key in ("video_path", "bridge_path", "mtime_ns", "size"):
+                latest[key] = base_entry[key]
+        persisted = _apply_session_result(video_id, latest, session, data_dir=data_dir)
     index_persisted = bool(persisted and (session.index_persisted or not session.is_alias))
     warning = "" if persisted else (session.warning or "Failed to persist video bridge session metadata")
     return {
@@ -3857,45 +3877,46 @@ def handle_video_bridge_resolve(
     video_id = str(request.get("video_id") or "").strip().lower()
     if not re.fullmatch(r"[0-9a-f]{8,16}", video_id):
         raise DownloaderError("Invalid video bridge ID")
-    entry = load_video_bridge_index(data_dir).get(video_id)
-    video_path_raw = str(entry.get("video_path") or "").strip() if isinstance(entry, dict) else ""
-    if not video_path_raw:
-        raise DownloaderError(f"Original video path not found for bridge ID {video_id}")
-    video_file = Path(video_path_raw).expanduser()
-    if not video_file.is_file():
-        raise DownloaderError(f"Original video file not found: {video_file}")
-    bridge_path = str(entry.get("bridge_path") or "").strip() if isinstance(entry, dict) else ""
-    poster_available = bool(bridge_path and Path(bridge_path).is_file())
-    if poster_available:
-        session = _video_bridge_session_path(
-            video_path_raw,
-            bridge_path,
-            data_dir=data_dir,
-            entry=entry,
-        )
-    else:
-        session = _master_session("")
-    legacy_session_path = ""
-    if bridge_path:
-        try:
-            legacy_dir = Path(video_path_raw).expanduser().resolve().parent / VIDEO_BRIDGE_SESSION_DIR
-            if legacy_dir.is_symlink() and legacy_dir.resolve() == video_bridges_dir(data_dir).resolve():
-                candidate = legacy_dir / Path(bridge_path).name
-                if candidate.is_file():
-                    legacy_session_path = str(candidate)
-        except OSError:
-            pass
+    with _video_bridge_session_transaction(video_id, data_dir):
+        entry = load_video_bridge_index(data_dir).get(video_id)
+        video_path_raw = str(entry.get("video_path") or "").strip() if isinstance(entry, dict) else ""
+        if not video_path_raw:
+            raise DownloaderError(f"Original video path not found for bridge ID {video_id}")
+        video_file = Path(video_path_raw).expanduser()
+        if not video_file.is_file():
+            raise DownloaderError(f"Original video file not found: {video_file}")
+        bridge_path = str(entry.get("bridge_path") or "").strip()
+        poster_available = bool(bridge_path and Path(bridge_path).is_file())
+        if poster_available:
+            session = _video_bridge_session_path(
+                video_path_raw,
+                bridge_path,
+                data_dir=data_dir,
+                entry=entry,
+            )
+        else:
+            session = _master_session("")
+        legacy_session_path = ""
+        if bridge_path:
+            try:
+                legacy_dir = Path(video_path_raw).expanduser().resolve().parent / VIDEO_BRIDGE_SESSION_DIR
+                if legacy_dir.is_symlink() and legacy_dir.resolve() == video_bridges_dir(data_dir).resolve():
+                    candidate = legacy_dir / Path(bridge_path).name
+                    if candidate.is_file():
+                        legacy_session_path = str(candidate)
+            except OSError:
+                pass
 
-    persisted = True
-    if poster_available and isinstance(entry, dict):
-        latest = load_video_bridge_index(data_dir).get(video_id, entry)
-        persisted = _apply_session_result(
-            video_id,
-            latest,
-            session,
-            data_dir=data_dir,
-            suppress_errors=True,
-        )
+        persisted = True
+        if poster_available:
+            latest = load_video_bridge_index(data_dir).get(video_id, entry)
+            persisted = _apply_session_result(
+                video_id,
+                latest,
+                session,
+                data_dir=data_dir,
+                suppress_errors=True,
+            )
     index_persisted = bool(persisted and (session.index_persisted or not session.is_alias))
     warning = "" if persisted else (session.warning or "Failed to persist video bridge session metadata")
     return {
